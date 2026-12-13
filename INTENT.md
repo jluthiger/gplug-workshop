@@ -36,7 +36,7 @@ Die App ist als **Vorlage** gedacht: eine zweite App für dynamische *Bezugs*tar
 ## 2. Datenquelle BKW
 
 ```
-GET https://api.bkw.ch/api/dyntariffs/v1/Tariffs/energyreturn
+GET https://api.bkw.ch/api/dyntariffs/v1/tariffs
 accept: application/json
 ```
 
@@ -63,7 +63,7 @@ Antwort: ca. **21 kB**, davon < 3 % Nutzdaten.
   - Endpoint akzeptiert **keine Query-Parameter** (400 bei jedem Parameter). Der Folgetag kann nicht angefordert werden; die Serie wechselt serverseitig. Gemessen an einem Sonntag: Wechsel zwischen **16:33 und 17:03 lokal** (14:33–15:03 UTC). Danach liefert der Endpoint **nur noch den Folgetag** — der laufende Tag ist nicht mehr abrufbar. Eine Messung an einem Werktag steht aus.
   - „Fehlende Werte werden weggelassen“ → die Antwort kann **weniger als 96 Einträge** enthalten. Jeder Eintrag muss über seinen eigenen `start_timestamp` dem Slot zugeordnet werden; Zählen der Einträge ist nicht zulässig. Laut Veranstalter liefert die BKW in der Praxis **alles oder nichts**; die Zuordnung per Zeitstempel bleibt als Absicherung.
   - Werte basieren auf ENTSO-E Day-Ahead; Schema folgt dem **VSE-Standard für dynamische Tarife**. Andere EVU mit dynamischem Tarif nutzen voraussichtlich dasselbe Format → Adapter-Design (§4) bestätigt.
-  - `/Tariffs` und `/Tariffs/energyreturn` liefern dasselbe.
+  - Seit 12.2026 heisst der Endpoint `/v1/tariffs` (Format unverändert: `feed_in` in `CHF_kWh`); der alte Pfad `/v1/Tariffs/energyreturn` antwortet mit 301.
 
 ## 3. Funktionale Anforderungen
 
@@ -194,7 +194,7 @@ Die Übungen sind so gewählt, dass sie den Datenfluss nicht verändern (nur Dar
 2. **Abrufzeitpunkt**: *Gemessen (an einem Sonntag):* Wechsel auf den Folgetag zwischen 16:33 und 17:03 lokal; danach nur noch Folgetag abrufbar. Cron-Zeiten in F1 entsprechend gesetzt. F5 kann ab ~17:00 die volle 10-h-Vorschau liefern. Offen: Bestätigung an einem Werktag (Messung wiederholen).
 3. **Reboot**: *Geklärt:* keine Persistenz notwendig, Grafik nach Reboot leer bis zum nächsten Abruf (siehe §4).
 7. **Firmware**: *Geklärt:* gPlugs aus dem Webshop gplug.ch haben Berry, UFS und SML aktiviert. Mindestversion **15.3.0**; ältere Geräte werden vor Ort per Datei-Upload aktualisiert.
-8. **Preisquelle**: *Entschieden:* BKW-Vergütung via `energyreturn`-Endpoint reicht. Kein Proxy, kein roher Spotpreis. (ENTSO-E direkt wäre auf dem ESP32 ohnehin nicht praktikabel: Token, XML, > 400 kB.)
+8. **Preisquelle**: *Entschieden:* BKW-Vergütung via `tariffs`-Endpoint (`feed_in`) reicht. Kein Proxy, kein roher Spotpreis. (ENTSO-E direkt wäre auf dem ESP32 ohnehin nicht praktikabel: Token, XML, > 400 kB.)
 9. **Lückenhafte Serien**: *Geklärt:* BKW liefert alles oder nichts. Slot-leer-Logik bleibt als Absicherung, kein Auffüllen mit Vorstundenwert.
 10. **Simulator**: *Entschieden:* Zeitraffer 5/15/60 min, zusätzlich `Po` (kW), Vortage mit Fake-Daten auffüllen (siehe F2). *Später (Issue #19):* ganz in den Emulator verschoben.
 11. **Vorbereitung Teilnehmende**: *Entschieden:* keine Vorab-Mail; Firmware-Upgrade, `Timezone 99` und Agent-Setup vor Ort (Ablauf: `RUNBOOK.md`).

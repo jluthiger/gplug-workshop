@@ -28,7 +28,7 @@ var SPOT_VERSION = "0.16.0"     # gleich wie VERSION; Titelzeile, Log und WebUI
 # ============================ Konfiguration ============================
 spot_cfg = {
   "meter_path": ["z", "Eo"],   # JSON-Pfad zum Einspeisezähler in tasmota.read_sensors()
-  "url": "https://api.bkw.ch/api/dyntariffs/v1/Tariffs/energyreturn",
+  "url": "https://api.bkw.ch/api/dyntariffs/v1/tariffs",
   "days": 4,                   # Tage im Ringpuffer (heute, morgen, gestern, vorgestern)
   "csv_dir": "/",              # Ablage der CSV-Dateien
   "dl_file": "/spot_dl.json",  # letzte BKW-Antwort (Download landet im Flash, nicht im RAM)

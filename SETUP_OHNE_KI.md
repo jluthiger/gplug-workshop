@@ -64,7 +64,7 @@ Fehler früh finden, ohne Upload. `berry` steckt im Docker-Image; ohne Sprachmod
 `docker-run.sh` nur einen `HINWEIS`, die Shell läuft trotzdem.
 
 ```sh
-curl -s -o app/bkw.json https://api.bkw.ch/api/dyntariffs/v1/Tariffs/energyreturn   # einmal
+curl -s -o app/bkw.json https://api.bkw.ch/api/dyntariffs/v1/tariffs   # einmal
 ./docker-run.sh bash
 cd app && berry desktop_harness.be
 ```

@@ -325,7 +325,7 @@ end
 
 # ---------------------------------------------------------------------------
 # BKW-Fixture: erzeugt eine Antwort im Format der echten BKW-API
-# (energyreturn, 96 Viertelstunden in UTC) für einen lokalen Tag
+# (tariffs/feed_in, 96 Viertelstunden in UTC) für einen lokalen Tag
 # ---------------------------------------------------------------------------
 var _EMU_BKW_PROFILE = [   # Rp/kWh je Stunde, Form eines typischen Herbsttages
   23.0, 22.3, 21.8, 21.5, 21.9, 23.1, 26.4, 29.8, 27.2, 22.5, 16.1, 11.3,

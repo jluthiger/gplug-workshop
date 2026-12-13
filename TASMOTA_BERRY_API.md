@@ -128,7 +128,7 @@ tasmota.add_driver(SpotUI())
 
 ```berry
 var wc = webclient()
-wc.begin("https://api.bkw.ch/api/dyntariffs/v1/Tariffs/energyreturn")
+wc.begin("https://api.bkw.ch/api/dyntariffs/v1/tariffs")
 wc.add_header("accept", "application/json")
 wc.set_timeouts(10000, 5000)
 var rc = wc.GET()                   # 200 ok; negative = connection error

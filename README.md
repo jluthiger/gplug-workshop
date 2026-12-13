@@ -78,7 +78,7 @@ kopieren.
 
 ### Funktionen (Referenz-App)
 
-- **Preise**: BKW-API `dyntariffs/v1/Tariffs/energyreturn`, 96 Viertelstundenwerte pro Tag,
+- **Preise**: BKW-API `dyntariffs/v1/tariffs`, 96 Viertelstundenwerte pro Tag,
   stündlich geprüft, nur bei Bedarf abgerufen. ~21 kB JSON wird sofort nach dem Parsen freigegeben.
 - **Zähler**: Export-Zählerstand aus dem gPlug-Script (`z.Eo`), alle 15 min, Delta auf 0.01 kWh.
   Die App hat keinen Simulator: Zähler und BKW-Preise simuliert der Emulator (2 Tage Vorlauf,
