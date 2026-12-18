@@ -943,6 +943,7 @@ Behebe nur diesen Fehler, lade neu hoch und lies das Log erneut.
   bleiben. Lehrt: Randbedingungen (Flash, RAM, bekannte Lecks) in den Prompt schreiben; prüfen,
   ob der Agent nur Funktionen aus `TASMOTA_BERRY_API.md` und der Sprachreferenz verwendet (dass
   `f.write` auch `bytes` nimmt, steht in keiner der beiden: nachfragen statt raten lassen).
+  Musterlösung (mit Bezug): `app/steps/bonus_persistenz/spot.be`.
 - **Bezug anzeigen** (ab Schritt 1): Der Zähler liefert neben der Einspeisung `z.Eo` auch den
   Bezug `z.Ei`. Ziel: Bezug pro ¼ h als Balken **nach unten** auf der kWh-Achse, eigene Farbe
   `COL_SUPPLY`, Textzeile «Bezug heute», Cursor zeigt «Bezug x kWh». Der Preis bekommt ein eigenes
@@ -962,6 +963,8 @@ Behebe nur diesen Fehler, lade neu hoch und lies das Log erneut.
   Balken nach oben und violette nach unten, Cursor zeigt «Bezug …». Lehrt: Datenquelle zeigen
   (Ausgabe von `tasmota.read_sensors()` in den Prompt), Darstellungsentscheid vorgeben (zwei
   Felder, Bezug gespiegelt), sonst erfindet der Agent eine eigene Achsenlösung.
+  Musterlösung auf Basis Schritt 1 (ohne Schattierung «negativer Preis»):
+  `app/steps/bonus_bezug/spot.be`.
 
 </details>
 
