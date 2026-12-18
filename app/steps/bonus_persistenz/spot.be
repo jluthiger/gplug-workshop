@@ -1,0 +1,1077 @@
+#- spot.be — gPlug Spot-Einspeisung, Referenz-App v0.16.0
+   Tasmota >= 15.3.0, ESP32-C3.
+
+   Funktionen
+     F1  BKW-Einspeisepreise laden (stündlicher Cron, nur wenn Preise fehlen), 2-Byte-Ringpuffer
+     F2  Einspeise- und Bezugszähler (Smart Meter) alle 15 min lesen, Differenzen speichern
+     F3  WebUI: Tageschart (96 Viertelstunden) in zwei Feldern: oben Spotpreis (Linie), unten
+         Einspeisung (Balken nach oben) und Bezug (Balken nach unten). Jetzt-Marke, Cursor mit
+         Werten. Chart über /spot.svg, nicht im 2.3-s-Refresh
+     F4  Tageszeile in /spot_YYYY-MM.csv, max. 2 Monatsdateien; Ringpuffer als /spot_buf.bin, damit
+         Preise und Energie einen Neustart überleben
+     F5  Command SpotPrices [60] — nächste 10 h als JSON (¼ h, mit 60 Stundenmittel)
+
+   Laden:  Br load("spot")     oder   load("spot") in autoexec.be
+   Test:   SpotStatus, SpotFetch, SpotFetch file, SpotTick, SpotPrices, SpotPrices 60
+
+   Zeit: alle Zeitstempel intern als "lokale Epoche" (tasmota.rtc("local")).
+   Tag = lokale Mitternacht, Slot = Viertelstunde 0..99 (DST-Tage haben 92/100).
+   BKW liefert UTC; jeder Preis wird einzeln auf lokalen Tag/Slot abgebildet,
+   damit es auch mit falsch konfigurierter Zeitzone konsistent bleibt.
+-#
+
+import string
+import json
+import persist
+import path
+
+var SPOT_VERSION = "0.16.0"     # gleich wie VERSION; Titelzeile, Log und WebUI
+
+# ============================ Konfiguration ============================
+spot_cfg = {
+  "meter_path": ["z", "Eo"],   # JSON-Pfad zum Einspeisezähler in tasmota.read_sensors()
+  "supply_path": ["z", "Ei"],  # JSON-Pfad zum Bezugszähler (OBIS 1.8.0)
+  "url": "https://api.bkw.ch/api/dyntariffs/v1/tariffs",
+  "days": 4,                   # Tage im Ringpuffer (heute, morgen, gestern, vorgestern)
+  "csv_dir": "/",              # Ablage der CSV-Dateien
+  "buf_file": "spot_buf.bin",  # Abbild des Ringpuffers in csv_dir (Persistenz über Neustart)
+  "dl_file": "/spot_dl.json",  # letzte BKW-Antwort (Download landet im Flash, nicht im RAM)
+  "fetch_min_heap": 70,        # kB frei (nach gc), sonst kein HTTPS-Abruf (TLS braucht ~40 kB am Stück)
+  "csv_hourly": false          # ERWEITERUNGSPUNKT Bonus CSV: Stundenwerte zusätzlich ablegen
+}
+
+# ============================ Zeit-Helfer ===============================
+# Alle Teile der App fragen die Zeit über spot_now(), damit Chart, Slots und Abruf dieselbe Zeit sehen.
+def spot_now()          return tasmota.rtc("local") end
+def spot_day(t)         return t - (t % 86400) end          # lokale Mitternacht
+def spot_slot(t)        return (t % 86400) / 900 end         # Viertelstunde 0..99
+def spot_round(x)       return x >= 0 ? int(x + 0.5) : int(x - 0.5) end
+def spot_time_ok()      return tasmota.rtc("utc") > 1700000000 end
+
+# Zeitzone: Sommerzeit rechnet Tasmota nur mit `Timezone 99` (Regeln TimeDst/TimeStd,
+# Standard = CET/CEST). Fester Offset (z.B. +01:00 ab Werk) = im Sommer 1 h falsch
+# -> Slots, Chart und CSV-Tag verschoben. Liefert Warntext oder nil.
+def spot_tz_warn()
+  var r = tasmota.cmd("Timezone", true)
+  if r == nil || !r.contains("Timezone") || r["Timezone"] == 99 return nil end
+  return string.format("Timezone %s fest, Sommerzeit fehlt: 'Timezone 99' setzen", str(r["Timezone"]))
+end
+
+# ============================ Ringpuffer ================================
+# Pro Tag 100 Slots x 2 Byte für Preis (1/10000 CHF/kWh), Einspeisung und Bezug (je 0.01 kWh).
+# 0x7FFF = ungültig. Tage werden über ihre lokale Mitternacht (Epoche) adressiert.
+class SpotStore
+  static INVALID = 0x7FFF
+  static SLOTS = 100
+  var ndays, keys, prices, energy, supply
+  var dirty                # Puffer seit dem letzten save() geändert
+
+  def init(ndays)
+    self.ndays = ndays
+    self.keys = []
+    for i:0..ndays-1 self.keys.push(0) end
+    self.prices = bytes(-(ndays * self.SLOTS * 2))
+    self.energy = bytes(-(ndays * self.SLOTS * 2))
+    self.supply = bytes(-(ndays * self.SLOTS * 2))
+    for i:0..ndays-1 self.clear_day(i) end
+  end
+
+  def clear_day(i)
+    for s:0..self.SLOTS-1
+      self.prices.seti((i * self.SLOTS + s) * 2, self.INVALID, 2)
+      self.energy.seti((i * self.SLOTS + s) * 2, self.INVALID, 2)
+      self.supply.seti((i * self.SLOTS + s) * 2, self.INVALID, 2)
+    end
+  end
+
+  # while statt for: jedes `for i:0..n` baut ein Range-Objekt, auf dem C3 ~0.2 ms pro Aufruf
+  def day_index(key)
+    var i = 0
+    while i < self.ndays
+      if self.keys[i] == key return i end
+      i += 1
+    end
+    return -1
+  end
+
+  # Byte-Offset des Tages in prices/energy oder -1. Für Schleifen über viele Slots: einmal holen,
+  # dann buf.geti(off + slot * 2, 2) direkt lesen und mit INVALID vergleichen. get() kostet auf dem
+  # C3 ~0.6 ms pro Wert (day_index + zwei Methodenaufrufe), geti() 0.04 ms.
+  def day_off(key)
+    var i = self.day_index(key)
+    return i < 0 ? -1 : i * self.SLOTS * 2
+  end
+
+  # Tag finden oder den ältesten Tag dafür freigeben
+  def day_alloc(key)
+    var i = self.day_index(key)
+    if i >= 0 return i end
+    i = 0
+    for j:1..self.ndays-1
+      if self.keys[j] < self.keys[i] i = j end
+    end
+    self.keys[i] = key
+    self.clear_day(i)
+    return i
+  end
+
+  def get(buf, key, slot)
+    var i = self.day_index(key)
+    if i < 0 || slot < 0 || slot >= self.SLOTS return nil end
+    var v = buf.geti((i * self.SLOTS + slot) * 2, 2)
+    return v == self.INVALID ? nil : v
+  end
+
+  def set(buf, key, slot, v)
+    if slot < 0 || slot >= self.SLOTS return end
+    var i = self.day_alloc(key)
+    var off = (i * self.SLOTS + slot) * 2
+    if buf.geti(off, 2) == v return end
+    buf.seti(off, v, 2)
+    self.dirty = true
+  end
+
+  def price(key, slot)     return self.get(self.prices, key, slot) end
+  def energy_at(key, slot) return self.get(self.energy, key, slot) end
+  def set_price(key, slot, v)  self.set(self.prices, key, slot, v) end
+  def set_energy(key, slot, v) self.set(self.energy, key, slot, v) end
+  def supply_at(key, slot) return self.get(self.supply, key, slot) end
+  def set_supply(key, slot, v) self.set(self.supply, key, slot, v) end
+
+  # ---- Persistenz: Abbild = keys (je 4 Byte) + prices + energy + supply, ~2.4 kB bei 4 Tagen.
+  # Binär, kein JSON: Text wäre 3x grösser und müsste ganz im RAM liegen.
+  def image_size()
+    return self.ndays * 4 + 3 * self.ndays * self.SLOTS * 2
+  end
+
+  # Abbild schreiben. f.write nimmt bytes direkt, kein Umweg über Strings.
+  def save(name)
+    var kb = bytes(-(self.ndays * 4))
+    for i:0..self.ndays-1 kb.seti(i * 4, self.keys[i], 4) end
+    var f = open(name, "w")
+    f.write(kb)
+    f.write(self.prices)
+    f.write(self.energy)
+    f.write(self.supply)
+    f.close()
+    self.dirty = false
+  end
+
+  # Abbild lesen; false, wenn die Datei fehlt oder eine andere Grösse hat (z.B. cfg["days"] geändert
+  # oder Abbild ohne Bezug). Blockweise mit readbytes, nicht f.read(n) (Leck in Tasmota 15.3).
+  def load(name)
+    if !path.exists(name) return false end
+    var n = self.ndays * self.SLOTS * 2
+    var f = open(name, "r")
+    if f.size() != self.image_size()
+      f.close()
+      return false
+    end
+    var kb = f.readbytes(self.ndays * 4)
+    var p = f.readbytes(n)
+    var e = f.readbytes(n)
+    var b = f.readbytes(n)
+    f.close()
+    if size(kb) != self.ndays * 4 || size(p) != n || size(e) != n || size(b) != n return false end
+    for i:0..self.ndays-1 self.keys[i] = kb.geti(i * 4, 4) end
+    self.prices = p
+    self.energy = e
+    self.supply = b
+    self.dirty = false
+    return true
+  end
+
+  # Anzahl gültiger Werte eines Tages
+  def count(buf, key)
+    var off = self.day_off(key)
+    if off < 0 return 0 end
+    var n = 0
+    for s:0..self.SLOTS-1
+      if buf.geti(off + s * 2, 2) != self.INVALID n += 1 end
+    end
+    return n
+  end
+end
+
+# ============================ App ======================================
+class SpotApp
+  var cfg, store
+  var cnt, cnt_t           # letzter Zählerstand kWh (real) und Zeitpunkt (lokal)
+  var cnt_s                # letzter Stand des Bezugszählers kWh (real), gleicher Zeitpunkt cnt_t
+  var last_fetch           # Text für UI / SpotStatus
+  var tz_warn              # Zeitzonen-Warnung (String) oder nil, stündlich geprüft
+  var busy
+  var time_tries          # Wartezyklen auf gültige Uhrzeit nach Kaltstart
+  var legend_html         # Legende + CSS, aus chart_curves() gebaut
+  var bw                  # Breite eines Werts in SVG-Einheiten (CH_W / CH_N)
+  var sums, sums_key      # Tagessummen von heute (day_sums) und ihr Tag, siehe today_sums
+  var chart_gen           # Stand der Chartdaten; data-v des Platzhalters #spotchart, siehe F3
+
+  def init(cfg)
+    self.cfg = cfg
+    self.store = SpotStore(cfg["days"])
+    self.load_buf()
+    self.last_fetch = "noch kein Abruf"
+    self.busy = false
+    self.time_tries = 0
+    self.bw = self.CH_W / self.CH_N
+    self.chart_gen = 0
+    self.legend_html = self.build_legend()
+    self.cnt = persist.find("spot_cnt", nil)
+    self.cnt_t = persist.find("spot_cnt_t", 0)
+    self.cnt_s = persist.find("spot_cnt_s", nil)
+    if tasmota.version() < 0x0F030000
+      log("SPOT: Tasmota < 15.3.0, nicht getestet", 2)
+    end
+    self.tz_warn = spot_tz_warn()
+    if self.tz_warn != nil log("SPOT: " + self.tz_warn, 2) end
+    tasmota.add_cron("0 */15 * * * *", /-> self.on_quarter(), "spot_q")
+    tasmota.add_cron("0 5 * * * *", /-> self.on_hour(), "spot_h")
+    tasmota.when_network_up(/-> self.on_net())
+  end
+
+  # ---------------------------------------------------------------- F1
+  # Nach Kaltstart/Restart ist die Uhr beim Laden noch nicht gestellt (NTP kommt erst nach
+  # dem WLAN). Die Regel Time#Initialized feuert oft, bevor sie registriert ist (Race:
+  # kein Abruf bis zum nächsten Stunden-Cron). Darum pollen.
+  def on_net()
+    tasmota.set_timer(2000, /-> self.on_time(), "spot_t")
+  end
+
+  def on_time()
+    if !spot_time_ok()
+      self.time_tries += 1
+      if self.time_tries < 150                     # max. 5 min, danach übernimmt on_hour
+        tasmota.set_timer(2000, /-> self.on_time(), "spot_t")
+      end
+      return
+    end
+    self.fetch_if_needed()
+  end
+
+  def on_hour()
+    self.tz_warn = spot_tz_warn()
+    self.fetch_if_needed()
+    self.save_buf()                                 # höchstens stündlich, nur wenn geändert
+  end
+
+  # Abrufen, wenn der aktuelle Preis, der Preis in 6 h oder (ab 17 Uhr) der
+  # Preis morgen Mittag fehlt. BKW liefert den Folgetag ab ca. 17 Uhr.
+  def need_fetch()
+    var now = spot_now()
+    if self.store.price(spot_day(now), spot_slot(now)) == nil return true end
+    var t6 = now + 6 * 3600
+    if self.store.price(spot_day(t6), spot_slot(t6)) == nil return true end
+    if tasmota.time_dump(now)["hour"] >= 17
+      var tm = spot_day(now) + 86400 + 12 * 3600
+      if self.store.price(spot_day(tm), spot_slot(tm)) == nil return true end
+    end
+    return false
+  end
+
+  def fetch_if_needed()
+    if spot_time_ok() && self.need_fetch() self.fetch() end
+  end
+
+  def fetch()
+    if self.busy return end
+    tasmota.gc()
+    var heap0 = tasmota.memory("heap_free")
+    if heap0 < self.cfg["fetch_min_heap"]           # TLS-Handshake bei knappem Heap: Absturz
+      self.last_fetch = string.format("übersprungen, heap %d kB", heap0)
+      log(string.format("SPOT: fetch übersprungen, heap %d < %d kB", heap0, self.cfg["fetch_min_heap"]), 2)
+      return
+    end
+    self.busy = true
+    var n = 0
+    try
+      var wc = webclient()
+      wc.begin(self.cfg["url"])
+      wc.add_header("accept", "application/json")
+      wc.set_timeouts(10000, 5000)
+      var rc = wc.GET()
+      if rc == 200
+        # Nicht get_string(): bei fragmentiertem Heap liefert es die (chunked) Antwort still
+        # abgeschnitten (65 kB frei: 8.7 von 21 kB). write_file streamt ins Flash.
+        if wc.write_file(self.cfg["dl_file"]) > 0
+          n = self.parse_file(self.cfg["dl_file"])
+        else
+          self.last_fetch = "Download fehlgeschlagen"
+        end
+      else
+        self.last_fetch = "HTTP " + str(rc)
+      end
+      wc.close()
+      wc = nil
+    except .. as e, m
+      self.last_fetch = "Fehler " + str(e)
+      log("SPOT: fetch " + str(e) + " " + str(m), 2)
+    end
+    tasmota.gc()
+    if n > 0
+      self.last_fetch = string.format("%d Werte um %s", n, tasmota.strftime("%H:%M", spot_now()))
+    end
+    self.data_changed()
+    if n > 0 self.save_buf() end                    # neue Preise sofort sichern
+    log(string.format("SPOT: fetch %s, heap %d -> %d kB", self.last_fetch, heap0, tasmota.memory("heap_free")), 2)
+    self.busy = false
+  end
+
+  # Offline-Fallback: gespeicherte BKW-Antwort aus dem Dateisystem parsen (SpotFetch file)
+  def fetch_file(name)
+    var n = 0
+    try
+      n = self.parse_file(name)
+    except .. as e, m
+      self.last_fetch = "Datei: " + str(m)
+    end
+    tasmota.gc()
+    if n > 0
+      self.last_fetch = string.format("%d Werte aus %s", n, name)
+      self.data_changed()
+    end
+    return n
+  end
+
+  # BKW-Antwort blockweise aus einer Datei parsen: nie mehr als ca. 2.5 kB Text im RAM.
+  # Ein am Blockende abgeschnittener Eintrag wird mit dem nächsten Block fertig gelesen.
+  # readbytes statt f.read(n): f.read(n) verliert in Tasmota 15.3 pro Durchlauf ~1.5 x n
+  # Byte Berry-Heap, readbytes()/readline() nicht.
+  def parse_file(name)
+    var n = 0
+    var rest = ""
+    var f = open(name, "r")
+    while true
+      var chunk = f.readbytes(2048)
+      if size(chunk) == 0 break end
+      var s = rest + chunk.asstring()
+      chunk = nil
+      var r = self.parse(s)
+      n += r[0]
+      rest = s[r[1]..]
+      if size(rest) > 4096 break end             # kein Eintrag in 4 kB: kein BKW-Format
+    end
+    f.close()
+    return n
+  end
+
+  # Werte direkt aus dem JSON-Text ziehen (kein json.load).
+  # Jeder Eintrag: "start_timestamp": "2026-10-17T22:00:00Z" ... "value": 0.194
+  # Leerzeichen/Zeilenumbrüche nach den Doppelpunkten sind erlaubt.
+  # Liefert [Anzahl Werte, Position nach dem letzten vollständigen Eintrag].
+  def parse(s)
+    var tz = tasmota.rtc("timezone") * 60
+    var n = 0
+    var pos = 0
+    var done = 0
+    while true
+      var p = string.find(s, '"start_timestamp"', pos)
+      if p < 0 break end
+      var a = string.find(s, '"', p + 17)          # öffnendes " des Zeitstempels
+      if a < 0 || a + 19 >= size(s) break end
+      var ts = s[a+1..a+19]                        # 19 Zeichen ohne 'Z'
+      var q = string.find(s, '"value"', a)
+      if q < 0 break end
+      var b = q + 7
+      while b < size(s) && (s[b] == ":" || s[b] == " " || s[b] == "\n" || s[b] == "\r" || s[b] == "\t") b += 1 end
+      var e = b
+      while e < size(s) && string.find("-0123456789.", s[e]) >= 0 e += 1 end
+      if e >= size(s) break end                    # Zahl evtl. am Blockende abgeschnitten
+      var val = real(s[b..e-1])
+      var t = tasmota.strptime(ts, "%Y-%m-%dT%H:%M:%S")   # Epoche UTC
+      if t != nil
+        var tl = t["epoch"] + tz                           # lokale Epoche
+        self.store.set_price(spot_day(tl), spot_slot(tl), spot_round(val * 10000))
+        n += 1
+      end
+      pos = e
+      done = e
+    end
+    return [n, done]
+  end
+
+  # ---------------------------------------------------------------- F2
+  # Zählerstände [Einspeisung, Bezug] in kWh, je nil wenn nicht lesbar. read_sensors() nur einmal
+  # lesen und parsen, beide Zähler aus derselben Antwort. Pfade konfigurierbar, Meter-Ausfall = nil.
+  def read_counters()
+    var j = json.load(tasmota.read_sensors())
+    if j == nil return [nil, nil] end
+    return [self.counter_at(j, self.cfg["meter_path"]), self.counter_at(j, self.cfg["supply_path"])]
+  end
+
+  # Wert am JSON-Pfad als kWh (real) oder nil
+  def counter_at(j, p)
+    var v = j
+    for k: p
+      if !isinstance(v, map) || !v.contains(k) return nil end
+      v = v[k]
+    end
+    v = real(v)
+    return v > 0 ? v : nil          # 0.0 = Meter nicht verbunden
+  end
+
+  # Differenz zweier Zählerstände in 0.01 kWh, begrenzt auf den Pufferbereich
+  def counter_diff(c, old)
+    var d = spot_round(c * 100) - spot_round(old * 100)
+    if d < 0 d = 0 end
+    if d > 32000 d = 32000 end
+    return d
+  end
+
+  # Alle 15 min: Differenzen der letzten Viertelstunde speichern, Tagesende abschliessen
+  def on_quarter()
+    if !spot_time_ok() return end
+    var now = spot_now()
+    var c = self.read_counters()
+    if c[0] != nil
+      var age = now - self.cnt_t
+      if age > 600 && age < 1500                          # genau eine Viertelstunde alt
+        var t = now - 900                                   # Slot, der gerade endete
+        if self.cnt != nil
+          self.store.set_energy(spot_day(t), spot_slot(t), self.counter_diff(c[0], self.cnt))
+        end
+        if c[1] != nil && self.cnt_s != nil
+          self.store.set_supply(spot_day(t), spot_slot(t), self.counter_diff(c[1], self.cnt_s))
+        end
+      end
+      self.cnt = c[0]
+      self.cnt_s = c[1]
+      self.cnt_t = now
+      persist.spot_cnt = c[0]
+      persist.spot_cnt_s = c[1]
+      persist.spot_cnt_t = now
+    end
+    if spot_slot(now) == 0                                  # erster Slot des neuen Tages
+      self.day_end(spot_day(now) - 86400)
+      persist.save()
+    end
+    self.data_changed()                                     # Summen neu, Chart neu (Jetzt-Marke wandert)
+  end
+
+  # ---------------------------------------------------------------- F4
+  # Summen eines Tages: [kWh, CHF, Anzahl Slots mit Energie, Bezug kWh]. Liest die Puffer direkt (day_off).
+  def day_sums(key)
+    var off = self.store.day_off(key)
+    if off < 0 return [0.0, 0.0, 0, 0.0] end
+    var pb = self.store.prices
+    var eb = self.store.energy
+    var sb = self.store.supply
+    var inv = self.store.INVALID
+    var e = 0
+    var v = 0.0
+    var n = 0
+    var b = 0
+    for s:0..self.store.SLOTS-1
+      var bz = sb.geti(off + s * 2, 2)
+      if bz != inv b += bz end
+      var en = eb.geti(off + s * 2, 2)
+      if en == inv continue end
+      e += en
+      n += 1
+      var p = pb.geti(off + s * 2, 2)
+      if p != inv v += en * p end             # 0.01 kWh * 1/10000 CHF/kWh = 1e-6 CHF, real wegen Überlauf
+    end
+    return [e / 100.0, v / 1000000.0, n, b / 100.0]
+  end
+
+  # Summen von heute, gecacht: WebUI und Telemetrie fragen sie alle paar Sekunden, ändern tun sie
+  # sich nur alle 15 min. Wer Energie oder Preise schreibt, ruft data_changed().
+  def today_sums(key)
+    if self.sums == nil || self.sums_key != key
+      self.sums = self.day_sums(key)
+      self.sums_key = key
+    end
+    return self.sums
+  end
+
+  # Energie oder Preise haben sich geändert: Summen-Cache leeren, Chart-Stand erhöhen (data-v,
+  # der Browser holt dann /spot.svg neu)
+  def data_changed()
+    self.sums = nil
+    self.chart_gen += 1
+  end
+
+  def day_end(key)
+    var sums = self.day_sums(key)
+    if sums[2] == 0 return end
+    try
+      var name = self.cfg["csv_dir"] + "spot_" + tasmota.strftime("%Y-%m", key) + ".csv"
+      var fresh = !path.exists(name)
+      var f = open(name, "a")
+      if fresh f.write("Datum;Energie_kWh;Verguetung_CHF\n") end
+      f.write(string.format("%s;%.2f;%.2f\n", tasmota.strftime("%Y-%m-%d", key), sums[0], sums[1]))
+      f.close()
+      self.csv_keep_newest("spot_", 2)
+      log(string.format("SPOT: CSV %s %.2f kWh %.2f CHF", tasmota.strftime("%Y-%m-%d", key), sums[0], sums[1]), 2)
+    except .. as e, m
+      log("SPOT: csv " + str(e) + " " + str(m), 2)
+    end
+    # ERWEITERUNGSPUNKT Bonus CSV: wenn cfg["csv_hourly"], 24 Stundenzeilen in
+    # spot_h_YYYY-MM.csv schreiben und self.csv_keep_newest("spot_h_", 2) aufrufen.
+  end
+
+  # Nur die n neuesten Dateien mit Präfix behalten (Namen sind chronologisch sortierbar)
+  def csv_keep_newest(prefix, n)
+    var names = []
+    for f: path.listdir(self.cfg["csv_dir"])
+      if size(f) > size(prefix) && f[0..size(prefix)-1] == prefix && f[-4..] == ".csv" names.push(f) end
+    end
+    while names.size() > n
+      var oldest = 0
+      for i:1..names.size()-1
+        if names[i] < names[oldest] oldest = i end
+      end
+      path.remove(self.cfg["csv_dir"] + names[oldest])
+      names.remove(oldest)
+    end
+  end
+
+  # ---------------------------------------------------------------- F5
+  # SpotPrices      -> 40 Viertelstundenwerte ab der laufenden Viertelstunde (wie BKW publiziert)
+  # SpotPrices 60   -> 10 Stundenwerte ab der laufenden Stunde (Mittel der Viertelstunden)
+  def cmd_prices(cmd, idx, payload)
+    if !spot_time_ok()
+      tasmota.resp_cmnd('{"SpotPrices":{"Error":"no time"}}')
+      return
+    end
+    var res = int(payload) == 60 ? 60 : 15
+    var now = spot_now()
+    var start = now - (now % (res * 60))
+    var out = ""
+    var n = 0
+    var t = start
+    while t < start + 10 * 3600
+      var val = nil
+      if res == 60
+        var sum = 0
+        var k = 0
+        for q:0..3
+          var p = self.store.price(spot_day(t + q * 900), spot_slot(t + q * 900))
+          if p != nil
+            sum += p
+            k += 1
+          end
+        end
+        if k > 0 val = sum / k end
+      else
+        val = self.store.price(spot_day(t), spot_slot(t))
+      end
+      if val == nil break end
+      out += (n > 0 ? "," : "") + string.format("%.4f", val / 10000.0)
+      n += 1
+      t += res * 60
+    end
+    if n == 0
+      tasmota.resp_cmnd('{"SpotPrices":{"Error":"no data"}}')
+      return
+    end
+    tasmota.resp_cmnd(string.format('{"SpotPrices":{"Start":"%s","Res":%d,"Unit":"CHF/kWh","Prices":[%s]}}',
+      tasmota.time_str(start), res, out))
+  end
+
+  # SpotFetch        -> BKW-API abrufen
+  # SpotFetch file   -> /bkw.json aus dem Dateisystem (Workshop ohne Internet)
+  # HTTPS-Abruf nicht im Command-Handler: aus Berry verschachtelt aufgerufen
+  # (Br tasmota.cmd("SpotFetch"), z.B. über brcmd.sh) stürzte der Abruf ab. Darum per Timer aus der Hauptschleife starten;
+  # Resultat danach mit SpotStatus oder im Log.
+  def cmd_fetch(cmd, idx, payload)
+    if payload == "file"
+      self.fetch_file("/bkw.json")
+      tasmota.resp_cmnd(string.format('{"SpotFetch":"%s"}', self.last_fetch))
+    else
+      tasmota.remove_timer("spot_f")
+      tasmota.set_timer(100, /-> self.fetch(), "spot_f")
+      tasmota.resp_cmnd('{"SpotFetch":"gestartet, Resultat in SpotStatus"}')
+    end
+  end
+
+  def cmd_tick(cmd, idx, payload)
+    self.on_quarter()
+    tasmota.resp_cmnd_done()
+  end
+
+  def cmd_status(cmd, idx, payload)
+    var days = ""
+    for i:0..self.store.ndays-1
+      var k = self.store.keys[i]
+      if k == 0 continue end
+      days += string.format('%s{"day":"%s","prices":%d,"energy":%d,"supply":%d}', size(days) > 0 ? "," : "",
+        tasmota.strftime("%Y-%m-%d", k), self.store.count(self.store.prices, k), self.store.count(self.store.energy, k),
+        self.store.count(self.store.supply, k))
+    end
+    tasmota.resp_cmnd(string.format('{"SpotStatus":{"Now":"%s","Counter":%s,"CounterSupply":%s,"CounterTime":"%s","LastFetch":"%s","Warn":%s,"HeapFree":%d,"Days":[%s]}}',
+      spot_time_ok() ? tasmota.time_str(spot_now()) : "", self.cnt == nil ? "null" : string.format("%.3f", self.cnt),
+      self.cnt_s == nil ? "null" : string.format("%.3f", self.cnt_s),
+      self.cnt_t > 0 ? tasmota.time_str(self.cnt_t) : "", self.last_fetch,
+      self.tz_warn == nil ? "null" : '"' + self.tz_warn + '"', tasmota.memory("heap_free"), days))
+  end
+
+  # ---------------------------------------------------------------- F3  Chart
+  # Sensorbereich = Kopfzeilen -> Platzhalter #spotchart -> Legende -> Fusszeilen. Tasmota ruft
+  # web_sensor() bei jedem WebRefresh (2.3 s), darum steht das Chart nicht darin: der Platzhalter
+  # trägt data-v (Stand der Daten, chart_gen); das Cursor-Script holt /spot.svg (page_svg) einmal
+  # pro Seite und neu, wenn data-v wechselt (jede Viertelstunde, nach Abruf), und setzt es nach jedem
+  # Refresh wieder ein. Mit dem Chart im Refresh kostete jeder Refresh ~1.2 s Berry-Zeit: Load > 100 %,
+  # Abstürze am Kamstrup-gPlug.
+  # page_svg sendet das SVG in Häppchen (ein Durchlauf pro Kurve, tasmota.web_send), nie als ein
+  # String. web_send nur aus web_sensor(), page_svg() und den send_*-Helfern, nirgends sonst.
+  #
+  # Das Chart zeigt den heutigen Tag mit 96 Viertelstunden in zwei Feldern mit gemeinsamer Zeitachse:
+  # oben Spotpreis Rp/kWh als Linie (Achse rechts), unten Einspeisung kWh/¼h als Balken nach oben
+  # und Bezug als Balken nach unten (Achse links). Jedes Feld hat seine eigene 0-Linie.
+  # Einheiten aus dem Ringpuffer: Preis 1/10000 CHF/kWh (Rp/kWh = p/100), Energie 0.01 kWh.
+  # nil = kein Wert = Lücke im Chart.
+  #
+  # ERWEITERUNGSPUNKT Schritt 2 (Negativpreis): Balkenfarbe COL_NEG statt COL_ENERGY, wenn der Preis
+  #   im selben Wert < 0 ist; in send_axes den Bereich unter der 0-Rp-Linie schattieren, nur wenn
+  #   es negative Preise gibt. Legendentext von 'e' ergänzen.
+  # ERWEITERUNGSPUNKT Schritt 3 (3 Tage, Stundenwerte): CH_N = 72, CH_MIN = 60; Stundenwerte einmal
+  #   pro page_svg in feste bytes-Puffer rechnen (Ringpuffer direkt lesen, day_off); value_range, send_bars, send_polyline lesen dann
+  #   daraus. send_x_axis mit Tagesgrenzen und Tagesnamen, data-d für den Cursor.
+  # ERWEITERUNGSPUNKT Schritt 4 (Vergütung): zweites Chart unterhalb (viewBox höher), Vergütung
+  #   pro Stunde in fill_hours mitrechnen, Balken mit send_bars, Summe über alle Stunden, data-v
+  #   für den Cursor (zeigt dann CHF).
+
+  # Geometrie des SVG (viewBox 0 -8 340 212; y < 0 ist Platz für die Cursor-Werte).
+  # Feld Preis von CH_Y_TOP bis P_BASE, Feld Energie von E_TOP bis CH_Y_BASE (darunter die Zeitachse).
+  static CH_X0 = 30.0
+  static CH_W = 270.0
+  static CH_Y_TOP = 10.0
+  static P_BASE = 72.0
+  static E_TOP = 86.0
+  static CH_Y_BASE = 176.0
+  static P_MAX_STEPS = 5         # Stufen pro Achse höchstens, je mind. 12 SVG-Einheiten hoch
+  static E_MAX_STEPS = 6
+  static CH_N = 96               # Werte im Chart: Viertelstunden eines Tages (DST-Tage: 92/100, Rest fällt weg)
+  static CH_MIN = 15             # Minuten pro Wert
+  static CH_SEND_EVERY = 24      # nach so vielen Werten wird der Teilstring gesendet
+  static E_STEPS = [1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000]   # Achsenstufen kWh (0.01 kWh)
+  static P_STEPS = [100, 200, 500, 1000, 2000, 5000, 10000]          # Achsenstufen Rp (1/10000 CHF)
+
+  # Farben (Legende, Kurven, Kopfzeilen, Cursor-Script)
+  static COL_ENERGY = "#7bc96f"
+  static COL_SUPPLY = "#b48cf0"
+  static COL_NEG = "#f0a35e"
+  static COL_PRICE = "#5bc8f5"
+  static COL_PAY = "#f5d04c"
+  static COL_COST = "#ff6b6b"
+  static COL_NOW = "#bbb"
+  static COL_AXIS = "#aaa"
+  static COL_GRID = "#444"
+  static COL_ZERO = "#888"
+
+  # Kurven des Charts, eine Zeile pro Kurve: [Kurzbuchstabe k, Legenden-HTML].
+  # Daraus folgen: SVG-Gruppe id='s<k>', Legenden-Span id='l<k>', Body-Klasse 'h<k>' = ausgeblendet.
+  def chart_curves()
+    return [
+      ["e", string.format("<span style='color:%s'>&#9632;</span> Einspeisung", self.COL_ENERGY)],
+      ["b", string.format("<span style='color:%s'>&#9632;</span> Bezug", self.COL_SUPPLY)],
+      ["p", string.format("<span style='color:%s'>&#8212;</span> Spotpreis", self.COL_PRICE)],
+      ["n", string.format("<span style='color:%s'>&#9478;</span> jetzt", self.COL_NOW)]
+    ]
+  end
+
+  # Legende + CSS aus chart_curves(), einmal in init() gebaut (self.legend_html).
+  # Klick auf einen Eintrag schaltet die Body-Klasse 'h<k>' um; das CSS blendet dann die SVG-Gruppe
+  # aus und dimmt den Eintrag. Zustand auf <body>, weil Tasmota den Sensorbereich alle paar
+  # Sekunden per AJAX ersetzt; Scripts darin laufen nicht, Klassen auf <body> überleben.
+  def build_legend()
+    var hide = []
+    var dim = []
+    var spans = []
+    for c: self.chart_curves()
+      hide.push(string.format("body.h%s #s%s", c[0], c[0]))
+      dim.push(string.format("body.h%s #l%s", c[0], c[0]))
+      spans.push(string.format("<span id='l%s' onclick=\"document.body.classList.toggle('h%s')\">%s</span>", c[0], c[0], c[1]))
+    end
+    return "<style>" + hide.concat(",") + "{display:none}" + dim.concat(",") + "{opacity:.35}</style>"
+      "<div style='font-size:.9em;color:#aaa;text-align:center;margin:2px 0 8px;cursor:pointer;user-select:none'>"
+      + spans.concat(" &nbsp; ") + "</div>"
+  end
+
+  # ---- Werte und Skalen
+  # Wertebereich [lo, hi] der Chart-Werte: lo <= 0, hi >= floor, damit die Achse nie entartet.
+  # value_at(i) liefert den Rohwert (int) oder nil.
+  def value_range(value_at, floor)
+    var lo = 0
+    var hi = floor
+    for i:0..self.CH_N-1
+      var v = value_at(i)
+      if v == nil continue end
+      if v < lo lo = v end
+      if v > hi hi = v end
+    end
+    return [lo, hi]
+  end
+
+  # Achse mit runden Stufen: [lo, hi] auf ein Vielfaches von step erweitern, höchstens n Stufen
+  # (nach dem Runden gezählt). steps: aufsteigende Kandidaten in der Einheit der Werte. 0 liegt
+  # immer auf einer Stufe.
+  def nice_range(r, steps, n)
+    var lo, hi
+    for c: steps
+      lo = -((-r[0] + c - 1) / c) * c
+      hi = ((r[1] + c - 1) / c) * c
+      if hi - lo <= n * c return [lo, hi, c] end
+    end
+    return [lo, hi, steps[-1]]
+  end
+
+  # Lineare y-Skala: Wert lo -> base (unten), hi -> base - h (oben). Liefert eine Funktion.
+  # x-Position eines Werts i: linker Rand CH_X0 + i * bw, Mitte CH_X0 + (i + 0.5) * bw.
+  def y_scale(lo, hi, base, h)
+    return / v -> base - (v - lo) * h / (hi - lo)
+  end
+
+  # ---- Sensorbereich
+  def web_sensor()
+    if !spot_time_ok() return end
+    try
+      var now = spot_now()
+      var key = spot_day(now)
+      self.send_header(key, spot_slot(now), self.today_sums(key))
+      tasmota.web_send(string.format("<div id='spotchart' data-v='%d'></div>", self.chart_gen))
+      tasmota.web_send(self.legend_html)
+      self.send_footer(now)
+    except .. as e, m
+      log("SPOT: web_sensor " + str(e) + " " + str(m), 2)
+    end
+  end
+
+  # ---- Chart-Handler /spot.svg (siehe F3 oben)
+  def web_add_handler()
+    import webserver
+    webserver.on("/spot.svg", /-> self.page_svg(), webserver.HTTP_GET)
+  end
+
+  def page_svg()
+    import webserver
+    try
+      webserver.content_open(200, "image/svg+xml")
+      if spot_time_ok()
+        var now = spot_now()
+        self.send_svg(spot_day(now), now)
+      end
+      webserver.content_close()
+    except .. as e, m
+      log("SPOT: page_svg " + str(e) + " " + str(m), 2)
+    end
+  end
+
+  # Kopfzeilen oberhalb des Tasmota-Hauptmenüs. Tasmota rendert web_sensor() in der Tabelle #l1;
+  # wir schliessen sie, machen #l1 zur Flex-Spalte und setzen unseren Block mit order:-1 davor.
+  # send_footer() öffnet mit {t} wieder eine Tabelle für die restlichen Sensoren.
+  def send_header(key, slot, sums)
+    var pnow = self.store.price(key, slot)
+    tasmota.web_send("</table><style>#l1{display:flex;flex-direction:column}</style><div style='order:-1;width:100%'>")
+    tasmota.web_send("<table style='width:100%;font-size:1.25em;margin:4px 0 2px'>")
+    tasmota.web_send(string.format("<tr><th>Spotpreis jetzt</th><td style='color:%s'>%s</td></tr>",
+      self.COL_PRICE, pnow == nil ? "–" : string.format("%.1f Rp/kWh", pnow / 100.0)))
+    tasmota.web_send(string.format("<tr><th>Einspeisung heute</th><td style='color:%s'>%.2f kWh</td></tr>", self.COL_ENERGY, sums[0]))
+    tasmota.web_send(string.format("<tr><th>Bezug heute</th><td style='color:%s'>%.2f kWh</td></tr>", self.COL_SUPPLY, sums[3]))
+    tasmota.web_send(string.format("<tr><th>Vergütung heute</th><td style='color:%s'>%.2f CHF</td></tr>",
+      sums[1] >= 0 ? self.COL_PAY : self.COL_COST, sums[1]))
+    tasmota.web_send("</table>")
+  end
+
+  # Fusszeilen im Tasmota-Tabellenformat ({s} Name {m} Wert {e}), dann Trennlinie.
+  def send_footer(now)
+    tasmota.web_send("{t}")
+    var pnext = self.store.price(spot_day(now + 3600), spot_slot(now + 3600))
+    tasmota.web_send(string.format("{s}Nächste Stunde{m}%s{e}", pnext == nil ? "–" : string.format("%.1f Rp/kWh", pnext / 100.0)))
+    tasmota.web_send(string.format("{s}Preise{m}%s{e}", self.last_fetch))
+    tasmota.web_send(string.format("{s}Zähler Einspeisung{m}%s{e}",
+      self.cnt == nil ? "–" : string.format("%.3f kWh", self.cnt)))
+    tasmota.web_send(string.format("{s}Zähler Bezug{m}%s{e}",
+      self.cnt_s == nil ? "–" : string.format("%.3f kWh", self.cnt_s)))
+    if self.tz_warn != nil
+      tasmota.web_send(string.format("{s}<span style='color:%s'>&#9888; Zeitzone</span>{m}<span style='color:%s'>%s</span>{e}",
+        self.COL_COST, self.COL_COST, self.tz_warn))
+    end
+    tasmota.web_send("{s}App{m}v" + SPOT_VERSION + "{e}")
+    tasmota.web_send(string.format("</table><hr style='border:0;border-top:1px solid %s;margin:8px 0'></div>{t}", self.COL_AXIS))
+  end
+
+  # ---- SVG
+  # Das Chart ab start (lokale Mitternacht des ersten Tages). Jede Kurve ist eine SVG-Gruppe
+  # id='s<k>' (siehe chart_curves).
+  def send_svg(start, now)
+    var store = self.store
+    var bneg = / i -> self.supply_neg(start, i)
+    var e_hi = self.value_range(/ i -> store.energy_at(start, i), 10)[1]
+    var e_lo = self.value_range(bneg, 0)[0]
+    var er = self.nice_range([e_lo, e_hi], self.E_STEPS, self.E_MAX_STEPS)          # 0.01 kWh
+    var pr = self.nice_range(self.value_range(/ i -> store.price(start, i), 100), self.P_STEPS, self.P_MAX_STEPS)   # 1/10000 CHF/kWh
+    var py = self.y_scale(pr[0], pr[1], self.P_BASE, self.P_BASE - self.CH_Y_TOP)
+    var ey = self.y_scale(er[0], er[1], self.CH_Y_BASE, self.CH_Y_BASE - self.E_TOP)
+    self.send_svg_open(start)
+    self.send_axes(ey, py, er, pr)
+    self.send_bars("e", / i -> store.energy_at(start, i), / i, v -> self.COL_ENERGY, ey)
+    self.send_bars("b", bneg, / i, v -> self.COL_SUPPLY, ey)
+    self.send_polyline("p", self.COL_PRICE, / i -> self.store.price(start, i), py)
+    self.send_x_axis(start)
+    self.send_now_marker("n", start, now)
+    tasmota.web_send("</svg>")
+  end
+
+  # Bezug als negativer Wert für Achse und Balken nach unten; 0 oder kein Wert = nil (kein Balken)
+  def supply_neg(start, i)
+    var v = self.store.supply_at(start, i)
+    return (v == nil || v == 0) ? nil : -v
+  end
+
+  # Öffnendes <svg>. Vertrag mit dem Cursor-Script (web_add_main_button): #spotsvg trägt
+  # data-x0, data-bw (SVG-Einheiten), data-n (Anzahl Werte), data-m (Minuten pro Wert), data-y2
+  # (Unterkante des Cursor-Bands) und data-p / data-e / data-b (Werte oder '-').
+  # Das Script zeigt Zeit und jeden vorhandenen Wert: data-p Rp/kWh, data-e kWh, data-b Bezug kWh,
+  # data-v CHF.
+  def send_svg_open(start)
+    tasmota.web_send(string.format("<svg id='spotsvg' viewBox='0 -8 340 212' style='width:100%%;display:block;margin:24px 0 6px' "
+      "xmlns='http://www.w3.org/2000/svg' data-x0='%.0f' data-bw='%.4f' data-n='%d' data-m='%d' data-y2='%.0f'",
+      self.CH_X0, self.bw, self.CH_N, self.CH_MIN, self.CH_Y_BASE))
+    self.send_data_attr("p", / i -> self.store.price(start, i))
+    self.send_data_attr("e", / i -> self.store.energy_at(start, i))
+    self.send_data_attr("b", / i -> self.store.supply_at(start, i))
+    tasmota.web_send(">")
+  end
+
+  # Ein Attribut data-<name>='w0,w1,...' mit allen Werten ('-' = keiner). In Häppchen von
+  # CH_SEND_EVERY Werten gesendet, damit nie die ganze Liste als String im RAM liegt.
+  def send_data_attr(name, value_at)
+    var s = " data-" + name + "='"
+    for i:0..self.CH_N-1
+      var v = value_at(i)
+      s += (v == nil ? "-" : str(v)) + (i < self.CH_N-1 ? "," : "'")
+      if i % self.CH_SEND_EVERY == self.CH_SEND_EVERY - 1
+        tasmota.web_send(s)
+        s = ""
+      end
+    end
+  end
+
+  # Zwei Felder, je mit Gitter in runden Stufen (nice_range) und eigener Nulllinie: oben Preisachse
+  # rechts, unten kWh-Achse links (unter 0 = Bezug, ohne Vorzeichen beschriftet). Einheiten über
+  # dem jeweiligen Feld. Weitere Achsen nur nach Rückfrage (AGENTS.md).
+  def send_axes(ey, py, er, pr)
+    var x0 = self.CH_X0
+    var x1 = self.CH_X0 + self.CH_W
+    var s = ""
+    var p = pr[0]
+    while p <= pr[1]
+      s += string.format("<line x1='%.0f' y1='%.1f' x2='%.0f' y2='%.1f' stroke='%s' stroke-width='0.5'/>", x0, py(p), x1, py(p), self.COL_GRID)
+      s += string.format("<text x='%.0f' y='%.1f' fill='%s' font-size='10'>%.0f</text>", x1 + 4, py(p) + 3.5, self.COL_PRICE, p / 100.0)
+      p += pr[2]
+    end
+    s += string.format("<line x1='%.0f' y1='%.1f' x2='%.0f' y2='%.1f' stroke='%s' stroke-width='0.7'/>", x0, py(0), x1, py(0), self.COL_ZERO)
+    s += string.format("<text x='%.0f' y='%.0f' fill='%s' font-size='8'>Rp.</text>", x1 + 4, self.CH_Y_TOP - 6, self.COL_PRICE)
+    tasmota.web_send(s)
+    s = ""
+    var e = er[0]
+    while e <= er[1]
+      var ae = e < 0 ? -e : e
+      s += string.format("<line x1='%.0f' y1='%.1f' x2='%.0f' y2='%.1f' stroke='%s' stroke-width='0.5'/>", x0, ey(e), x1, ey(e), self.COL_GRID)
+      s += string.format("<text x='%.0f' y='%.1f' fill='%s' font-size='10' text-anchor='end'>%s</text>", x0 - 4, ey(e) + 3.5,
+        e < 0 ? self.COL_SUPPLY : self.COL_ENERGY, e == 0 ? "0" : string.format(er[2] % 10 == 0 ? "%.1f" : "%.2f", ae / 100.0))
+      e += er[2]
+    end
+    s += string.format("<line x1='%.0f' y1='%.1f' x2='%.0f' y2='%.1f' stroke='%s' stroke-width='0.7'/>", x0, ey(0), x1, ey(0), self.COL_ZERO)
+    s += string.format("<text x='%.0f' y='%.0f' fill='%s' font-size='8' text-anchor='end'>kWh</text>", x0 - 4, self.E_TOP - 6, self.COL_ENERGY)
+    tasmota.web_send(s)
+  end
+
+  # Balken pro Wert in der Gruppe id='s<cid>': ab der Nulllinie y_of(0) nach oben bzw. unten.
+  # value_at(i) -> Rohwert oder nil (kein Balken), color_at(i, v) -> Farbe.
+  # Ein <path> pro Farbe, jeder Balken ein dicker Strich "M x y0 V y" (stroke-width = Balkenbreite):
+  # 16 statt 67 Byte und 2 statt 4 Zahlen pro Balken (ein <rect> kostete auf dem C3 1.5 ms).
+  # Ein Pfad bleibt unter 1.5 kB (72 Balken), darum erst am Schluss senden.
+  def send_bars(cid, value_at, color_at, y_of)
+    var bw = self.bw
+    var y0 = y_of(0)
+    var y0s = string.format("%.1f", y0)
+    var paths = {}                                   # Farbe -> Pfaddaten
+    for i:0..self.CH_N-1
+      var v = value_at(i)
+      if v == nil continue end
+      var y = y_of(v)
+      if v >= 0 && y > y0 - 0.3 y = y0 - 0.3 end     # mindestens ein sichtbarer Strich
+      if v < 0 && y < y0 + 0.3 y = y0 + 0.3 end
+      var c = color_at(i, v)
+      paths[c] = paths.find(c, "") + string.format("M%.1f %sV%.1f", self.CH_X0 + (i + 0.5) * bw, y0s, y)
+    end
+    var s = string.format("<g id='s%s' fill='none' stroke-width='%.1f'>", cid, bw * 0.8)
+    for c: paths.keys()
+      tasmota.web_send(s + string.format("<path stroke='%s' d='%s'/>", c, paths[c]))
+      s = ""
+    end
+    tasmota.web_send(s + "</g>")
+  end
+
+  # Eine Kurve als Treppenlinie in der Gruppe id='s<cid>': jeder Wert waagrecht über seine Breite
+  # (diskrete ¼-h-Preise). value_at(i) -> Rohwert oder nil, y_of(wert)
+  # -> SVG-y. Bei nil endet die Polyline, die nächste beginnt beim nächsten Wert (Lücke). Nach je
+  # CH_SEND_EVERY Werten wird gesendet, der String bleibt klein. attrs: weitere SVG-Attribute als
+  # String, z.B. "stroke-dasharray='4,2'" (weglassen oder nil = keine).
+  def send_polyline(cid, color, value_at, y_of, attrs)
+    if attrs == nil attrs = "" end
+    var s = string.format("<g id='s%s'>", cid)
+    var bw = self.bw
+    var open_line = false
+    for i:0..self.CH_N-1
+      var v = value_at(i)
+      if v == nil
+        if open_line
+          s += "'/>"
+          open_line = false
+        end
+        continue
+      end
+      if !open_line
+        s += string.format("<polyline fill='none' stroke='%s' stroke-width='1.5'%s points='", color, attrs)
+        open_line = true
+      end
+      var x = self.CH_X0 + i * bw
+      var y = y_of(v)
+      s += string.format("%.1f,%.1f %.1f,%.1f ", x, y, x + bw, y)
+      if i % self.CH_SEND_EVERY == self.CH_SEND_EVERY - 1
+        tasmota.web_send(s)
+        s = ""
+      end
+    end
+    if open_line s += "'/>" end
+    tasmota.web_send(s + "</g>")
+  end
+
+  # Gestrichelte Marke "jetzt".
+  def send_now_marker(cid, start, now)
+    var xn = self.CH_X0 + (now - start) * self.bw / (self.CH_MIN * 60)
+    if xn < self.CH_X0 || xn > self.CH_X0 + self.CH_W return end
+    var s = string.format("<g id='s%s' stroke='%s' stroke-dasharray='3,2'>", cid, self.COL_NOW)
+    s += string.format("<line x1='%.1f' y1='%.0f' x2='%.1f' y2='%.0f'/>", xn, self.CH_Y_TOP, xn, self.CH_Y_BASE)
+    s += string.format("<text x='%.1f' y='%.0f' fill='%s' stroke='none' font-size='7' text-anchor='middle'>jetzt</text></g>", xn, self.CH_Y_TOP - 3, self.COL_NOW)
+    tasmota.web_send(s)
+  end
+
+  # Grundlinie und Stundenmarken 00..24.
+  def send_x_axis(start)
+    var x0 = self.CH_X0
+    var y = self.CH_Y_BASE
+    var s = string.format("<line x1='%.0f' y1='%.0f' x2='%.0f' y2='%.0f' stroke='%s'/>", x0, y, x0 + self.CH_W, y, self.COL_AXIS)
+    for h: [0, 6, 12, 18, 24]
+      var x = x0 + self.CH_W * h / 24
+      s += string.format("<line x1='%.1f' y1='%.0f' x2='%.1f' y2='%.0f' stroke='%s'/>", x, y, x, y + 3, self.COL_AXIS)
+      s += string.format("<text x='%.1f' y='%.0f' fill='%s' font-size='11' text-anchor='middle'>%02d</text>", x, y + 18, self.COL_AXIS, h)
+    end
+    tasmota.web_send(s)
+  end
+
+  # ---- Cursor-Script
+  # Cursor-Band (halbtransparente Spalte über den Wert, mind. 2 Einheiten breit) mit Werten beim
+  # Überfahren/Antippen des Charts. Das Script steht ausserhalb des Sensorbereichs
+  # (web_add_main_button rendert unterhalb der Sensoren) und läuft einmal pro Seitenaufruf; im
+  # Sensorbereich liefe es nie, weil Tasmota den per AJAX ersetzt. Ablauf:
+  #   1. bei jeder Mausbewegung das aktuelle #spotsvg suchen (nach jedem Refresh ein neues Element)
+  #   2. einmal eine Gruppe <g id='cur'> mit Band und Text anhängen
+  #   3. Mausposition -> SVG-x -> Wert i (data-x0, data-bw, data-n)
+  #   4. Zeit aus i und data-m (mit Tag aus data-d, falls vorhanden), dazu jeder vorhandene Wert:
+  #      data-p Rp/kWh, data-e kWh, data-v CHF. Neue Werte brauchen nur ihr data-Attribut.
+  #   5. Chart-Lader c(): nach jedem AJAX-Refresh (MutationObserver auf #l1) das gemerkte SVG in den
+  #      leeren Platzhalter #spotchart setzen; hat sich data-v geändert, /spot.svg holen und einsetzen
+  #      (ein Fehlschlag setzt V zurück, der nächste Refresh versucht es erneut)
+  #   6. danach letzte Mausposition erneut anwenden
+  # Gleich in allen Ausbaustufen. Der String ist absichtlich kompakt; Änderungen nur mit Test im Browser.
+  def web_add_main_button()
+    import webserver
+    webserver.content_send(string.format("<script>(function(){var N='http://www.w3.org/2000/svg',L=null;"
+      "function f(ev){var s=document.getElementById('spotsvg');if(!s)return;var d=s.dataset;"
+      "var g=s.getElementById('cur');if(!g){g=document.createElementNS(N,'g');g.id='cur';"
+      "g.innerHTML=\"<rect y='10' height='\"+(d.y2-10)+\"' fill='#fff' fill-opacity='.2' pointer-events='none'/><text x='170' y='-1' font-size='9' fill='#fff' text-anchor='middle'></text>\";s.appendChild(g);}"
+      "var t=ev.touches?ev.touches[0]:ev;L={clientX:t.clientX,clientY:t.clientY};"
+      "var el=document.elementFromPoint(t.clientX,t.clientY);if(!el||!el.closest('#spotsvg')){g.style.display='none';return;}"
+      "var r=s.getBoundingClientRect(),x=(t.clientX-r.left)*340/r.width,x0=+d.x0,bw=+d.bw,i=Math.floor((x-x0)/bw);"
+      "if(i<0||i>=+d.n){g.style.display='none';return;}g.style.display='';"
+      "var xc=x0+(i+.5)*bw,w=Math.max(bw,2),l=g.firstChild,tx=g.lastChild;l.setAttribute('x',xc-w/2);l.setAttribute('width',w);"
+      "function a(k){return d[k]?d[k].split(',')[i]:'-'}var p=a('p'),e=a('e'),b=a('b'),v=a('v'),mm=i*d.m;"
+      "var h=(d.d?d.d.split(',')[Math.floor(mm/1440)]+' ':'')+('0'+Math.floor(mm%%1440/60)).slice(-2)+':'+('0'+mm%%60).slice(-2);"
+      "tx.innerHTML=h+'  <tspan fill=\"%s\">'+(p=='-'?'–':(p/100).toFixed(1)+' Rp/kWh')+'</tspan>'"
+      "+(e=='-'?'':' · <tspan fill=\"%s\">'+(e/100).toFixed(2)+' kWh</tspan>')"
+      "+(b=='-'?'':' · <tspan fill=\"%s\">Bezug '+(b/100).toFixed(2)+' kWh</tspan>')"
+      "+(v=='-'?'':' · <tspan fill=\"'+(v<0?'%s':'%s')+'\">'+(v/1e6).toFixed(3)+' CHF</tspan>');}"
+      "document.addEventListener('mousemove',f);document.addEventListener('touchstart',f,{passive:true});document.addEventListener('touchmove',f,{passive:true});"
+      "var V=null,S='';function c(){var d=document.getElementById('spotchart');if(!d)return;if(S&&!d.firstChild)d.innerHTML=S;"
+      "if(d.dataset.v!==V){V=d.dataset.v;fetch('spot.svg').then(function(r){if(!r.ok)throw 0;return r.text()}).then(function(t){S=t;"
+      "var e=document.getElementById('spotchart');if(e)e.innerHTML=S;if(L)f(L);}).catch(function(){V=null});}if(L)f(L);}c();"
+      "var l1=document.getElementById('l1');if(l1)new MutationObserver(c).observe(l1,{childList:true});})();</script>",
+      self.COL_PRICE, self.COL_ENERGY, self.COL_SUPPLY, self.COL_COST, self.COL_PAY))
+  end
+
+  # Telemetrie (tele/SENSOR, Status 10): ERWEITERUNGSPUNKT Bonus Shelly/MQTT (Drittsysteme)
+  def json_append()
+    if !spot_time_ok() return end
+    var now = spot_now()
+    var key = spot_day(now)
+    var p = self.store.price(key, spot_slot(now))
+    var sums = self.today_sums(key)
+    tasmota.response_append(string.format(',"Spot":{"Price":%s,"EnergyToday":%.2f,"RevenueToday":%.2f,"SupplyToday":%.2f}',
+      p == nil ? "null" : string.format("%.4f", p / 10000.0), sums[0], sums[1], sums[3]))
+  end
+
+  def save_before_restart()
+    self.save_buf()
+    persist.save()
+  end
+
+  # ---- Persistenz des Ringpuffers (cfg["buf_file"] in cfg["csv_dir"])
+  def buf_name()
+    return self.cfg["csv_dir"] + self.cfg["buf_file"]
+  end
+
+  # Ringpuffer sichern, nur wenn er sich geändert hat (Flash schonen)
+  def save_buf()
+    if !self.store.dirty return end
+    try
+      self.store.save(self.buf_name())
+    except .. as e, m
+      log("SPOT: save_buf " + str(e) + " " + str(m), 2)
+    end
+  end
+
+  # Ringpuffer beim Start laden; fehlende oder unpassende Datei = leer starten
+  def load_buf()
+    try
+      if self.store.load(self.buf_name())
+        log("SPOT: Daten aus " + self.buf_name() + " geladen", 2)
+      elif path.exists(self.buf_name())
+        log("SPOT: " + self.buf_name() + " hat falsche Grösse, ignoriert", 2)
+      end
+    except .. as e, m
+      log("SPOT: load_buf " + str(e) + " " + str(m), 2)
+    end
+  end
+end
+
+# ============================ Start ====================================
+# Erneutes load("spot") (Entwicklung): alte Instanz abmelden, sonst doppelte UI/Crons.
+import global
+var spot_reload = global.contains("spot") && global.spot != nil   # strict: kein direkter Zugriff auf undeklariertes `spot`
+if spot_reload
+  try
+    global.spot.save_buf()                          # vor dem Neuladen sichern; alte Fassung ohne save_buf: nichts tun
+  except .. as e, m
+  end
+  tasmota.remove_driver(global.spot)
+  tasmota.remove_cron("spot_q")
+  tasmota.remove_cron("spot_h")
+  tasmota.remove_timer("spot_t")
+  tasmota.remove_timer("spot_f")
+end
+spot = SpotApp(spot_cfg)
+tasmota.add_driver(spot)
+# web_add_handler ruft Tasmota nur beim Start des Webservers auf. Beim Neuladen (load("spot"))
+# die Route /spot.svg selbst auf die neue Instanz umhängen, sonst liefert die alte App das Chart
+# und bleibt im Speicher.
+if spot_reload spot.web_add_handler() end
+tasmota.add_cmd("SpotPrices", /c, i, p -> spot.cmd_prices(c, i, p))
+tasmota.add_cmd("SpotFetch",  /c, i, p -> spot.cmd_fetch(c, i, p))
+tasmota.add_cmd("SpotTick",   /c, i, p -> spot.cmd_tick(c, i, p))
+tasmota.add_cmd("SpotStatus", /c, i, p -> spot.cmd_status(c, i, p))
+log(string.format("SPOT: v%s geladen, heap_free=%d kB", SPOT_VERSION, tasmota.memory("heap_free")), 2)
