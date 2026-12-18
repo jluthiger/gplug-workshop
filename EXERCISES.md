@@ -223,7 +223,8 @@ Daten vollständig, Darstellung minimal:
   mit negativen Preisen von 12 bis 15 Uhr (Testfall Schritt 2). Auf dem gPlug zeigt dieselbe App
   echte Werte: Vortage füllen sich erst mit der Zeit, negative Preise gibt es nur, wenn BKW sie
   liefert. Preise liegen nur im RAM: nach einem Upload oder Neustart nach ca. 17 Uhr fehlt heute bis
-  Mitternacht (BKW liefert dann nur noch morgen). Gute Stände darum vor 17 Uhr auf den gPlug übertragen.
+  Mitternacht (BKW liefert dann nur noch morgen). Gute Stände darum vor 17 Uhr auf den gPlug übertragen
+  (oder Bonus «Daten über Neustart retten» bauen).
 - Vorhandene Helfer: `chart_curves()`, `send_polyline(...)`, `value_range(...)`, `nice_range(...)`
   (runde Achsenstufen), `y_scale(...)`, `send_data_attr(...)` (Werte für den Cursor),
   Farbkonstanten `COL_...`, Datenzugriff `self.store.price(key, slot)` (1/10'000 CHF/kWh) und
@@ -916,7 +917,7 @@ Behebe nur diesen Fehler, lade neu hoch und lies das Log erneut.
 ## Bonus (wer fertig ist)
 
 <details>
-<summary>Zwei Ideen: CSV mit Stundenwerten, Schwellwert an Shelly/MQTT</summary>
+<summary>Drei Ideen: CSV mit Stundenwerten, Schwellwert an Shelly/MQTT, Daten über Neustart retten</summary>
 
 - **CSV mit Stundenwerten**: zusätzlich zur Tageszeile `spot_h_YYYY-MM.csv`, Aufbewahrung zwei
   Monate. Erweiterungspunkt `cfg["csv_hourly"]` und `day_end()`. Lehrt: Testbarkeit einfordern
@@ -924,6 +925,24 @@ Behebe nur diesen Fehler, lade neu hoch und lies das Log erneut.
 - **Schwellwert an Shelly/MQTT**: bei Preis unter/über Schwelle ein HTTP-schaltbares Gerät
   schalten oder per `mqtt.publish` melden. Erweiterungspunkt `json_append()` / neuer Command. Lehrt:
   Drittsystem-API als Kontext geben (Shelly-Doku-Auszug), sonst rät der Agent.
+- **Daten über Neustart retten**: Preise und Energie (Ringpuffer `SpotStore`) überleben heute
+  weder Neustart noch Upload; nach ca. 17 Uhr fehlen dann die Preise von heute. Ziel: Ringpuffer
+  als Binärabbild `spot_buf.bin` in `cfg["csv_dir"]` sichern und beim Start laden; Chart,
+  Einspeisung und Vergütung sind danach wieder da (Zählerstand liegt schon in `persist`).
+  Erweiterungspunkt `# ERWEITERUNGSPUNKT Bonus Persistenz` (in `SpotStore` und bei
+  `save_before_restart()`). Vorgaben:
+  - schreiben nur, wenn geändert: nach erfolgreichem Abruf sofort, sonst höchstens stündlich
+    (`on_hour`), in `save_before_restart()` und vor `load("spot")` (Flash schonen);
+  - binär (`bytes`, ~1.6 kB), kein JSON und kein `persist`; Datei mit falscher Grösse ignorieren;
+  - lesen mit `f.readbytes(n)`, nicht `f.read(n)`; alles in `try ... except`.
+
+  Prüfen: Log zeigt beim Start `SPOT: Daten aus /spot_buf.bin geladen`. `SpotStatus` vor und nach
+  einem zweiten `./upload.sh app/spot.be`: gleiche Tage und Anzahl Werte, «Einspeisung heute»
+  unverändert, Heap stabil. Im Emulator spielt jeder App-Start 2 Vortage vor, aussagekräftig ist
+  darum der heutige Tag. Auf dem gPlug: nach 17 Uhr in der WebUI *Neustart*, die Preise von heute
+  bleiben. Lehrt: Randbedingungen (Flash, RAM, bekannte Lecks) in den Prompt schreiben; prüfen,
+  ob der Agent nur Funktionen aus `TASMOTA_BERRY_API.md` und der Sprachreferenz verwendet (dass
+  `f.write` auch `bytes` nimmt, steht in keiner der beiden: nachfragen statt raten lassen).
 
 </details>
 

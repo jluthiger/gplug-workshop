@@ -159,6 +159,11 @@ Beispiele, die auf F5 bzw. `webclient` aufsetzen und in ≤ 30 min mit Agent-Hil
 - **Shelly schalten**: Cron stündlich, `SpotPrices`-Daten lesen, bei Preis unter/über Schwelle `webclient.GET("http://<shelly-ip>/relay/0?turn=on")`.
 - **MQTT-Publish** der Tagessumme (`mqtt.publish`) für ein Drittsystem.
 - **Tele-JSON**: Preis und Tagessumme via `json_append` in `tele/SENSOR` einblenden.
+- **Persistenz über Neustart** (Bonus-Übung, Dezember 2026): Ringpuffer `SpotStore` (Tagesschlüssel, Preise, Energie aller `cfg["days"]` Tage, ~1.6 kB) als Binärabbild `spot_buf.bin` in `cfg["csv_dir"]`, beim Start in `init()` geladen. Danach sind Chart, Einspeisung und Vergütung (Bilanz, aus dem Puffer gerechnet) nach Neustart und Upload wieder da; der Zählerstand liegt schon in `persist`. Behebt die Lücke „Neustart nach ca. 17 Uhr: heutige Preise fehlen bis Mitternacht“ (F1, BKW liefert dann nur noch morgen). Vorgaben:
+  - Schreiben nur, wenn sich der Puffer geändert hat: nach jedem erfolgreichen Abruf sofort, sonst höchstens stündlich (`on_hour`), in `save_before_restart()` und vor `load("spot")`. ≤ 24 Schreibvorgänge à 1.6 kB pro Tag (vgl. §4 Flash). Verlust bei Stromausfall oder `BrRestart`: höchstens 1 h Energie.
+  - Format binär (`bytes`, kein JSON, kein `persist`: Listen/Maps dort nur mit `persist.dirty()`, Text 3× grösser). Datei mit unerwarteter Grösse (z.B. `cfg["days"]` geändert) ignorieren, nicht abstürzen.
+  - Lesen mit `f.readbytes(n)` (nicht `f.read(n)`, siehe F1), Fehler mit `try/except` abfangen und loggen.
+  - Erweiterungspunkt `# ERWEITERUNGSPUNKT Bonus Persistenz` in `SpotStore` und bei `save_before_restart()`.
 
 ## 4. Nicht-funktionale Anforderungen
 
@@ -167,7 +172,7 @@ Beispiele, die auf F5 bzw. `webclient` aufsetzen und in ≤ 30 min mit Agent-Hil
 - **Zeit**: Erst arbeiten, wenn die Uhrzeit gültig ist (NTP synchronisiert).
 - **Sommer-/Winterzeit**: Tage mit 23 h bzw. 25 h haben 92 bzw. 100 Viertelstunden. Ringpuffer-Slots daher für **100 Werte pro Serie** auslegen oder Länge pro Serie mitführen.
 - **Flash**: wenige Schreibzugriffe (eine Zeile pro Tag, optional 24 Zeilen pro Tag).
-- **Persistenz über Reboot**: laut Veranstalter **nicht notwendig**. Ringpuffer bleiben flüchtig; nach Reboot ist die Grafik bis zum nächsten Preisabruf leer. Die App hält trotzdem den letzten Zählerstand via `persist` (nur bei Tageswechsel und `save_before_restart`), damit die erste ¼ h nach Neustart nicht fehlt; darf entfallen. Begründung: Flash-Schonung, einfacher Code.
+- **Persistenz über Reboot**: laut Veranstalter **nicht notwendig**, in der Referenz-App nicht enthalten, als Bonus-Übung vorgesehen (F6). Ringpuffer bleiben flüchtig; nach Reboot ist die Grafik bis zum nächsten Preisabruf leer. Die App hält trotzdem den letzten Zählerstand via `persist` (nur bei Tageswechsel und `save_before_restart`), damit die erste ¼ h nach Neustart nicht fehlt; darf entfallen. Begründung: Flash-Schonung, einfacher Code.
 - **Firmware**: Mindestversion Tasmota **15.3.0**. App prüft beim Start `tasmota.version() < 0x0F030000` und loggt eine Warnung, wenn älter (kein Abbruch).
 - **Erweiterbarkeit**: Tarifabruf in eigener Klasse/Funktion kapseln (Adapter), damit ein Bezugs-Tarif (Groupe-E, EKZ) ohne Änderung von Speicher, Grafik, CSV und Command ergänzt werden kann.
 - **Lesbarkeit**: Code für Workshop-Teilnehmende nachvollziehbar (eine Datei bzw. wenige Klassen, kommentiert).
@@ -185,14 +190,14 @@ Die Übungen sind so gewählt, dass sie den Datenfluss nicht verändern (nur Dar
 ## 5. Abgrenzung (nicht Teil der App)
 
 - Laststeuerung selbst (übernehmen andere Apps/Geräte via Command F5).
-- Persistenz der RAM-Ringpuffer über einen Reboot hinaus (siehe offene Fragen).
+- Persistenz der RAM-Ringpuffer über einen Reboot hinaus (siehe offene Fragen); als Bonus-Übung beschrieben (F6).
 - Workshop-Infrastruktur: Docker-Sandbox mit opencode.ai, Anbindung Infomaniak-API bzw. gPlug-API, Aufwand/Offerte. Wird separat beantwortet.
 
 ## 6. Offene Fragen
 
 1. **„144 Werte“**: *Entschieden:* Referenz-App zeigt **3 Tage mit 72 Stundenwerten** gemäss `docs/zielbild.jpg` (siehe F3).
 2. **Abrufzeitpunkt**: *Gemessen (an einem Sonntag):* Wechsel auf den Folgetag zwischen 16:33 und 17:03 lokal; danach nur noch Folgetag abrufbar. Cron-Zeiten in F1 entsprechend gesetzt. F5 kann ab ~17:00 die volle 10-h-Vorschau liefern. Offen: Bestätigung an einem Werktag (Messung wiederholen).
-3. **Reboot**: *Geklärt:* keine Persistenz notwendig, Grafik nach Reboot leer bis zum nächsten Abruf (siehe §4).
+3. **Reboot**: *Geklärt:* keine Persistenz notwendig, Grafik nach Reboot leer bis zum nächsten Abruf (siehe §4). *Ergänzt (Dezember 2026):* Persistenz als Bonus-Übung (F6), Referenz-App bleibt ohne.
 7. **Firmware**: *Geklärt:* gPlugs aus dem Webshop gplug.ch haben Berry, UFS und SML aktiviert. Mindestversion **15.3.0**; ältere Geräte werden vor Ort per Datei-Upload aktualisiert.
 8. **Preisquelle**: *Entschieden:* BKW-Vergütung via `tariffs`-Endpoint (`feed_in`) reicht. Kein Proxy, kein roher Spotpreis. (ENTSO-E direkt wäre auf dem ESP32 ohnehin nicht praktikabel: Token, XML, > 400 kB.)
 9. **Lückenhafte Serien**: *Geklärt:* BKW liefert alles oder nichts. Slot-leer-Logik bleibt als Absicherung, kein Auffüllen mit Vorstundenwert.

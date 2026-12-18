@@ -136,6 +136,10 @@ class SpotStore
     end
     return n
   end
+
+  # ERWEITERUNGSPUNKT Bonus Persistenz: save(name) und load(name) schreiben bzw. lesen keys, prices und
+  #   energy als ein Binärabbild (bytes, kein JSON; lesen mit f.readbytes, nicht f.read(n)). Datei mit
+  #   falscher Grösse ignorieren. Aufrufe siehe save_before_restart() in SpotApp.
 end
 
 # ============================ App ======================================
@@ -863,6 +867,9 @@ class SpotApp
       p == nil ? "null" : string.format("%.4f", p / 10000.0), sums[0], sums[1]))
   end
 
+  # ERWEITERUNGSPUNKT Bonus Persistenz: hier, nach jedem erfolgreichen Abruf, höchstens stündlich
+  #   (on_hour, nur wenn Energie oder Preise geändert) und vor load("spot") (Start-Abschnitt) den
+  #   Ringpuffer nach cfg["csv_dir"] + "spot_buf.bin" sichern; in init() laden.
   def save_before_restart()
     persist.save()
   end
