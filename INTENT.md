@@ -164,6 +164,12 @@ Beispiele, die auf F5 bzw. `webclient` aufsetzen und in ≤ 30 min mit Agent-Hil
   - Format binär (`bytes`, kein JSON, kein `persist`: Listen/Maps dort nur mit `persist.dirty()`, Text 3× grösser). Datei mit unerwarteter Grösse (z.B. `cfg["days"]` geändert) ignorieren, nicht abstürzen.
   - Lesen mit `f.readbytes(n)` (nicht `f.read(n)`, siehe F1), Fehler mit `try/except` abfangen und loggen.
   - Erweiterungspunkt `# ERWEITERUNGSPUNKT Bonus Persistenz` in `SpotStore` und bei `save_before_restart()`.
+- **Bezug anzeigen** (Bonus-Übung, Dezember 2026, ab Schritt 1): Bezugszähler `z.Ei` (OBIS 1.8.0, liefern beide gPlug-Varianten und der Emulator) wie die Einspeisung alle 15 min lesen, Differenz in 0.01 kWh in einem dritten Puffer `SpotStore.supply` (+800 B RAM), Zählerstand in `persist`. Nur Energie, kein Geld: es gibt keinen Bezugspreis (die BKW-Serie ist der Einspeisetarif). Vorgaben:
+  - Pfad konfigurierbar `cfg["supply_path"] = ["z", "Ei"]`; `read_sensors()` nur einmal pro Viertelstunde lesen und parsen, beide Zähler daraus.
+  - Chart: Bezug als Balken **nach unten** (Farbe `COL_SUPPLY`), auf derselben kWh-Achse links (keine weitere Achse); 0 kWh bleibt auf 0 Rp. Damit unter der 0-Linie Platz ist, liegt sie so hoch, wie die Achse mit dem grösseren Anteil unter 0 verlangt (Bezug oder negativer Preis). Die Schattierung „negativer Preis“ reicht nur bis zum tiefsten Preis.
+  - Textzeile „Bezug heute“, `data-b` für den Cursor (Cursor-Script zeigt „Bezug x kWh“), Legende `b`, `SpotStatus` mit `supply` pro Tag und `CounterSupply`, Telemetrie `SupplyToday`. CSV unverändert (Spaltenwechsel mitten im Monat bräche das Format).
+  - Ab Schritt 3 (Stundenwerte): Bezug in `fill_hours` mitsummieren. Mit Bonus Persistenz: `supply` gehört ins Abbild (Dateigrösse ändert sich, alte Datei wird ignoriert).
+  - Erweiterungspunkt `# ERWEITERUNGSPUNKT Bonus Bezug` in F2.
 
 ## 4. Nicht-funktionale Anforderungen
 
@@ -203,7 +209,7 @@ Die Übungen sind so gewählt, dass sie den Datenfluss nicht verändern (nur Dar
 9. **Lückenhafte Serien**: *Geklärt:* BKW liefert alles oder nichts. Slot-leer-Logik bleibt als Absicherung, kein Auffüllen mit Vorstundenwert.
 10. **Simulator**: *Entschieden:* Zeitraffer 5/15/60 min, zusätzlich `Po` (kW), Vortage mit Fake-Daten auffüllen (siehe F2). *Später (Issue #19):* ganz in den Emulator verschoben.
 11. **Vorbereitung Teilnehmende**: *Entschieden:* keine Vorab-Mail; Firmware-Upgrade, `Timezone 99` und Agent-Setup vor Ort (Ablauf: `RUNBOOK.md`).
-4. **„Kosten“**: *Geklärt:* Es gibt eine Grösse, `Vergütung = Preis × Einspeisung` pro Slot. Negativer Preis → negativer Wert = Kosten. Bezug wird nicht erfasst. Folgen: Grafik zeigt Balken unter null, CSV-Tagessumme kann negativ sein.
+4. **„Kosten“**: *Geklärt:* Es gibt eine Grösse, `Vergütung = Preis × Einspeisung` pro Slot. Negativer Preis → negativer Wert = Kosten. Bezug wird nicht erfasst (Referenz-App; Bezug in kWh als Bonus-Übung, F6). Folgen: Grafik zeigt Balken unter null, CSV-Tagessumme kann negativ sein.
 5. **Auflösung**: *Entschieden:* 0.01 kWh pro Viertelstunde (siehe F2). Tagessumme ist bei beiden Auflösungen auf ±1 Einheit genau, da auf Zählerständen gerundet wird; der Unterschied liegt nur in der Darstellung pro Slot.
 6. **Command-Format**: *Entschieden:* Viertelstunden als Default (BKW publiziert verschiedene Preise pro ¼ h), ab der laufenden Viertelstunde; `SpotPrices 60` liefert Stundenmittel ab der laufenden Stunde. Feld `Res` kennzeichnet die Auflösung (siehe F5). Früher stündlich als Default (bis v0.15.0).
 

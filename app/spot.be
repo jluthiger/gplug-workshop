@@ -335,6 +335,10 @@ class SpotApp
   end
 
   # ---------------------------------------------------------------- F2
+  # ERWEITERUNGSPUNKT Bonus Bezug: Bezugszähler cfg["supply_path"] = ["z", "Ei"] (OBIS 1.8.0) aus
+  #   derselben read_sensors()-Antwort lesen, ¼-h-Differenz wie bei der Einspeisung in einen dritten
+  #   Puffer SpotStore.supply (0.01 kWh), eigener Zählerstand in persist, Summe in day_sums.
+  #   Anzeige ab Schritt 1: Balken nach unten auf der kWh-Achse, siehe EXERCISES.md.
   # Zählerstand kWh oder nil. Pfad konfigurierbar, Meter-Ausfall = nil.
   def read_counter()
     var j = json.load(tasmota.read_sensors())

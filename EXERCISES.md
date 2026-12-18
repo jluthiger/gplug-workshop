@@ -917,7 +917,7 @@ Behebe nur diesen Fehler, lade neu hoch und lies das Log erneut.
 ## Bonus (wer fertig ist)
 
 <details>
-<summary>Drei Ideen: CSV mit Stundenwerten, Schwellwert an Shelly/MQTT, Daten über Neustart retten</summary>
+<summary>Vier Ideen: CSV mit Stundenwerten, Schwellwert an Shelly/MQTT, Daten über Neustart retten, Bezug anzeigen</summary>
 
 - **CSV mit Stundenwerten**: zusätzlich zur Tageszeile `spot_h_YYYY-MM.csv`, Aufbewahrung zwei
   Monate. Erweiterungspunkt `cfg["csv_hourly"]` und `day_end()`. Lehrt: Testbarkeit einfordern
@@ -943,6 +943,23 @@ Behebe nur diesen Fehler, lade neu hoch und lies das Log erneut.
   bleiben. Lehrt: Randbedingungen (Flash, RAM, bekannte Lecks) in den Prompt schreiben; prüfen,
   ob der Agent nur Funktionen aus `TASMOTA_BERRY_API.md` und der Sprachreferenz verwendet (dass
   `f.write` auch `bytes` nimmt, steht in keiner der beiden: nachfragen statt raten lassen).
+- **Bezug anzeigen** (ab Schritt 1): Der Zähler liefert neben der Einspeisung `z.Eo` auch den
+  Bezug `z.Ei`. Ziel: Bezug pro ¼ h als Balken **nach unten** auf derselben kWh-Achse, eigene
+  Farbe `COL_SUPPLY`, Textzeile «Bezug heute», Cursor zeigt «Bezug x kWh». Nur kWh, keine CHF:
+  BKW liefert den Einspeisetarif, keinen Bezugspreis. Erweiterungspunkt
+  `# ERWEITERUNGSPUNKT Bonus Bezug` in F2. Vorgaben:
+  - `cfg["supply_path"] = ["z", "Ei"]`; `read_sensors()` nur einmal pro Viertelstunde lesen,
+    beide Zähler aus derselben Antwort; dritter Puffer `SpotStore.supply` wie `energy`;
+  - keine weitere Achse: 0 kWh bleibt auf 0 Rp., die 0-Linie rückt so weit nach oben, wie Bezug
+    oder negativer Preis Platz brauchen; die Schattierung «negativer Preis» nur bis zum tiefsten Preis;
+  - `data-b` für den Cursor, Kurve `b` in `chart_curves()`; CSV bleibt unverändert;
+  - ab Schritt 3: Bezug in `fill_hours` mitsummieren; mit Bonus Persistenz: `supply` ins Abbild.
+
+  Prüfen: `SpotStatus` zeigt `CounterSupply` und pro Tag `supply` (gleich viele Werte wie
+  `energy`); «Bezug heute» wächst pro Viertelstunde um die Differenz von `CounterSupply`. Heap
+  vorher und nachher messen (+800 B Puffer erwartet). Im Browser: violette Balken unter der 0-Linie, Cursor
+  zeigt «Bezug …». Lehrt: Datenquelle zeigen (Ausgabe von `tasmota.read_sensors()` in den Prompt),
+  Darstellungsentscheid vorgeben (gespiegelt, gleiche Achse), sonst baut der Agent eine zweite Achse.
 
 </details>
 
