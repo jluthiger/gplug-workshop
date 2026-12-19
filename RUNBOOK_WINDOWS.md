@@ -373,6 +373,9 @@ Punkte 1–2 unverändert eingeben. Für die Übung ein zweites PowerShell-Fenst
    - IP aus Schritt 4 eintragen, Benutzer `admin`. Passwort nur, wenn im gPlug ein Web-Passwort
      gesetzt ist (*Einstellungen* → *Sonstige Einstellungen* → *Web Admin Password*).
    - *Testen* (speichert IP und Benutzer). Erwartet: `verbunden, Tasmota 15.…`.
+   - Mehrere gPlugs: jeder neue kommt mit *Testen* in die Liste, im Auswahlfeld darüber wechseln.
+     gPlug über einen Tunnel (z.B. `ssh -L 9081:<gplug-ip>:80 …`): `localhost:9081` eintragen, der
+     Emulator verbindet im Container über `host.docker.internal`.
    - *Auf gPlug hochladen*, Rückfrage bestätigen. Übertragen wird immer der aktuelle Build aus dem
      Emulator (das, was `./upload.sh` zuletzt hochgeladen hat), als **eine** Datei `/spot.tapp`
      (kompakt ohne Kommentare). Tasmota lädt sie bei jedem Start von selbst.
@@ -420,7 +423,7 @@ Alles grün: weiter mit [`EXERCISES.md`, Abschnitt *Vorbereitung*](https://githu
 | `Permission denied` bei `./upload.sh` | `chmod +x *.sh` |
 | `WARNUNG: INFOMANIAK_PRODUCT_ID … nicht gesetzt` / `method_not_found` | Helfer rufen (Workshop-Image fehlt?) |
 | `FEHLER: http://… nicht erreichbar` | Emulator läuft nicht: `docker compose up -d emulator` (Schritt 3b) |
-| *Auf gPlug übertragen* meldet `nicht erreichbar` | IP falsch, Notebook nicht im Workshop-WLAN, oder VPN getrennt (Schritt 4 B) |
+| *Auf gPlug übertragen* meldet `nicht erreichbar` | IP falsch, Notebook nicht im Workshop-WLAN, oder VPN getrennt (Schritt 4 B); bei `localhost:PORT … via host.docker.internal` läuft der Tunnel nicht oder der Emulator ist älter (`docker compose up -d --build emulator`) |
 | *Auf gPlug übertragen* meldet `HTTP 401` | Web-Passwort des gPlug eintragen, Benutzer `admin` |
 | Upload meldet `Nicht genug Speicherplatz` | `./upload.sh` erneut ausführen |
 | `!! heap_free … < 100 kB: Gerät wird neu gestartet` | normal, das Skript wartet selbst (ca. 20 s) |

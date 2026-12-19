@@ -1,4 +1,4 @@
-#- spot.be — gPlug Spot-Einspeisung, Referenz-App v0.16.0
+#- spot.be — gPlug Spot-Einspeisung, Referenz-App v0.17.0
    Tasmota >= 15.3.0, ESP32-C3.
 
    Funktionen
@@ -23,7 +23,7 @@ import json
 import persist
 import path
 
-var SPOT_VERSION = "0.16.0"     # gleich wie VERSION; Titelzeile, Log und WebUI
+var SPOT_VERSION = "0.17.0"     # gleich wie VERSION; Titelzeile, Log und WebUI
 
 # ============================ Konfiguration ============================
 spot_cfg = {
@@ -335,20 +335,32 @@ class SpotApp
   end
 
   # ---------------------------------------------------------------- F2
-  # ERWEITERUNGSPUNKT Bonus Bezug: Bezugszähler cfg["supply_path"] = ["z", "Ei"] (OBIS 1.8.0) aus
-  #   derselben read_sensors()-Antwort lesen, ¼-h-Differenz wie bei der Einspeisung in einen dritten
-  #   Puffer SpotStore.supply (0.01 kWh), eigener Zählerstand in persist, Summe in day_sums.
+  # ERWEITERUNGSPUNKT Bonus Bezug: Bezugszähler cfg["supply_path"] = ["z", "Ei"] (OBIS 1.8.0, bei
+  #   Doppeltarif "Ei1" + "Ei2", wie in read_counter) aus derselben read_sensors()-Antwort lesen,
+  #   ¼-h-Differenz wie bei der Einspeisung in einen dritten Puffer SpotStore.supply (0.01 kWh),
+  #   eigener Zählerstand in persist, Summe in day_sums.
   #   Anzeige ab Schritt 1: Balken nach unten auf der kWh-Achse, siehe EXERCISES.md.
   # Zählerstand kWh oder nil. Pfad konfigurierbar, Meter-Ausfall = nil.
+  # Liefert der Zähler keine Summe (Doppeltarif, z.B. nur "Eo1"/"Eo2" für Hoch-/Niedertarif),
+  # werden die Tarifregister zum letzten Pfadschlüssel addiert.
   def read_counter()
     var j = json.load(tasmota.read_sensors())
     if j == nil return nil end
     var v = j
-    for k: self.cfg["meter_path"]
-      if !isinstance(v, map) || !v.contains(k) return nil end
-      v = v[k]
+    var p = self.cfg["meter_path"]
+    for i: 0 .. size(p) - 2
+      if !isinstance(v, map) || !v.contains(p[i]) return nil end
+      v = v[p[i]]
     end
-    v = real(v)
+    if !isinstance(v, map) return nil end
+    var k = p[-1]
+    if v.contains(k)
+      v = real(v[k])
+    elif v.contains(k + "1")
+      v = real(v[k + "1"]) + real(v.find(k + "2", 0))
+    else
+      return nil
+    end
     return v > 0 ? v : nil          # 0.0 = Meter nicht verbunden
   end
 

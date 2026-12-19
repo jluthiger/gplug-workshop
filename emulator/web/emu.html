@@ -62,9 +62,13 @@ h3{font-size:12px;color:var(--mut);margin:12px 0 4px;font-weight:600}
   <div class="col">
     <section class="hl">
       <h2>Auf gPlug übertragen <span id="gstat" class="pill"></span></h2>
-      <p class="mut" style="margin:0 0 8px">Lädt den Build als <code>/spot.tapp</code> auf deinen gPlug und startet dort Berry neu. Das Passwort bleibt nur im Speicher des Emulators.</p>
+      <p class="mut" style="margin:0 0 8px">Lädt den Build als <code>/spot.tapp</code> auf deinen gPlug und startet dort Berry neu. Mehrere gPlugs: im Feld wählen, ein neuer kommt mit «Testen» dazu; Tunnel als <code>localhost:PORT</code>. Passwörter bleiben nur im Speicher des Emulators.</p>
+      <div class="row" style="margin-bottom:6px">
+        <select id="gsel" onchange="gWahl()" style="flex:2;min-width:150px" title="gespeicherte gPlugs"></select>
+        <button type="button" onclick="gEntf()" title="gewählten gPlug aus der Liste nehmen">Entfernen</button>
+      </div>
       <form class="row" onsubmit="gSpeichern();return false">
-        <input id="gip" placeholder="IP, z.B. 192.168.1.50" style="flex:2;min-width:150px" autocomplete="off">
+        <input id="gip" placeholder="IP oder Host:Port, z.B. 192.168.1.50, localhost:9081" style="flex:2;min-width:150px" autocomplete="off">
         <input id="guser" placeholder="Benutzer" value="admin" style="flex:1;min-width:70px" autocomplete="username">
         <input id="gpw" type="password" placeholder="Passwort" style="flex:1;min-width:100px" autocomplete="current-password">
         <button>Testen</button>
@@ -180,10 +184,14 @@ $('cmd').addEventListener('keydown',function(e){if(e.key==='ArrowUp'&&hpos>0){$(
   try{d.open=localStorage.getItem(id)==='1';}catch(e){}
   d.addEventListener('toggle',function(){try{localStorage.setItem(id,d.open?'1':'0');}catch(e){}});});
 /* --- Auf gPlug übertragen (server: geraet.py) --- */
-var gBuild=[];
+var gBuild=[],gListe='';
 function gMeld(t,ok){$('gstat').textContent=t;$('gstat').className='pill '+(ok?'ok':'err');}
 function gLaden(erst){fetch('/emu/api/geraet').then(function(r){return r.json();}).then(function(g){
-  if(erst){$('gip').value=g.ip;$('guser').value=g.user;if(g.password_set)$('gpw').placeholder='gespeichert';}
+  if(erst){$('gip').value=g.ip;$('guser').value=g.user;$('gpw').placeholder=g.password_set?'gespeichert':'Passwort';}
+  var l=JSON.stringify([g.ip,g.geraete||[]]);
+  if(l!==gListe){gListe=l;var o=(g.geraete||[]).map(function(x){
+      return '<option value="'+x.ip.replace(/"/g,'')+'"'+(x.ip===g.ip?' selected':'')+'>'+x.ip+(x.password_set?' \u{1F511}':'')+'</option>';});
+    o.push('<option value=""'+(g.ip?'':' selected')+'>neuer gPlug …</option>');$('gsel').innerHTML=o.join('');}
   gBuild=g.build||[];var t=gBuild.reduce(function(m,x){return Math.max(m,x.mtime);},0);
   $('gfiles').innerHTML=gBuild.length?'Build'+(t?' von '+new Date(t*1000).toTimeString().slice(0,5):'')+': '+
     gBuild.map(function(x){return '<code>'+x.name+'</code> '+(x.size/1024).toFixed(1)+' kB';}).join(', '):
@@ -195,6 +203,15 @@ function gSpeichern(){var b={ip:$('gip').value,user:$('guser').value};if($('gpw'
   post('geraet',b).then(function(r){if(r.error){gMeld(r.error,false);return;}$('gpw').value='';
     if(r.password_set)$('gpw').placeholder='gespeichert';
     return post('geraet/test').then(function(t){gMeld(t.ok?t.text:t.error,t.ok);});});}
+function gWahl(){var ip=$('gsel').value;$('gpw').value='';
+  if(!ip){$('gip').value='';$('guser').value='admin';$('gpw').placeholder='Passwort';$('gip').focus();return;}
+  post('geraet',{ip:ip}).then(function(r){if(r.error){gMeld(r.error,false);return;}
+    $('gip').value=r.ip;$('guser').value=r.user;$('gpw').placeholder=r.password_set?'gespeichert':'Passwort';
+    gMeld(ip+' gewählt'+(r.password_set?'':' (Passwort fehlt?)'),true);gLaden();});}
+function gEntf(){var ip=$('gsel').value;if(!ip)return;if(!confirm('gPlug '+ip+' aus der Liste nehmen?'))return;
+  post('geraet/entfernen',{ip:ip}).then(function(r){if(r.error){gMeld(r.error,false);return;}
+    $('gip').value=r.ip;$('guser').value=r.user;$('gpw').value='';$('gpw').placeholder=r.password_set?'gespeichert':'Passwort';
+    gMeld(ip+' entfernt',true);gLaden();});}
 function gUpload(){var f=gBuild.map(function(x){return x.name;});
   if(!$('gip').value){gMeld('zuerst IP eintragen',false);return;}
   if(!confirm('Aktuellen Build als /spot.tapp auf den gPlug '+$('gip').value+' hochladen und Berry neu starten?\n'+f.filter(function(n){return n!=='autoexec.be';}).join(', ')))return;

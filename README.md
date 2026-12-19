@@ -111,8 +111,9 @@ curl "$H/cm?cmnd=SpotStatus"
 
 Alternativ über die Tasmota-WebUI: *Werkzeuge → Dateisystem verwalten*, dann in der Konsole
 `BrRestart`. Existiert auf dem Gerät schon eine `autoexec.be`: dort `load("spot")` ergänzen.
-Konfiguration am Anfang von `app/spot.be` (`spot_cfg`): `sim`, `meter_path`, `days`,
-`csv_dir`, `csv_hourly`.
+Konfiguration am Anfang von `app/spot.be` (`spot_cfg`): `meter_path`, `days`,
+`csv_dir`, `csv_hourly`. Zähler mit Doppeltarif (nur `Eo1`/`Eo2`, keine Summe `Eo`) erkennt die
+App selbst und addiert die Tarifregister.
 
 ### Entwicklung
 
@@ -123,8 +124,9 @@ Konfiguration am Anfang von `app/spot.be` (`spot_cfg`): `sim`, `meter_path`, `da
 - `app/steps/hello_agent.be` – Musterlösung Schritt 0 mit opencode (Teil B).
 - `app/steps/bonus_bezug/spot.be` – Musterlösung Bonus «Bezug anzeigen» (auf Schritt 1, Chart in
   zwei Feldern); `app/steps/bonus_persistenz/spot.be` – Bonus «Daten über Neustart retten», baut auf
-  `bonus_bezug` auf. Von Hand gepflegt, `tools/make_steps.py` kennt sie nicht. Hochladen mit
-  `./upload.sh app/steps/bonus_bezug/spot.be` (Dateiname muss `spot.be` bleiben).
+  `bonus_bezug` auf; `app/steps/bonus_alle/spot.be` – alle Optionen (Schritte 1, 2, 4, 5, Bonus
+  Bezug, Persistenz, CSV-Stunden). Von Hand gepflegt, `tools/make_steps.py` kennt sie nicht.
+  Hochladen mit `./upload.sh app/steps/bonus_bezug/spot.be` (Dateiname muss `spot.be` bleiben).
 - `RUNBOOK_WINDOWS.md`, `RUNBOOK_MACOS.md`, `RUNBOOK_LINUX.md` – Schritte 2 und 4–6 sind in allen
   drei gleich; Änderungen dort in allen dreien nachführen.
 - `tools/build_tapp.sh` – `app/steps/spot_4.be` als `dist/spot.tapp` packen, kompakt ohne Kommentare
@@ -134,11 +136,11 @@ Konfiguration am Anfang von `app/spot.be` (`spot_cfg`): `sim`, `meter_path`, `da
   prüfen, `--write` schreibt). Nach Änderungen alle Stände mit dem Harness prüfen.
 - `app/desktop_harness.be` – spielt einen Tag auf dem PC durch (Zähler `z.Eo` als Stub) (`berry`, braucht `bkw.json`), endet
   mit `HARNESS OK`. `app/persist.be`, `app/path.be` – Stubs nur dafür.
-- `reference/` – `read_sensors`-Samples (gPlug L+G E450, Kamstrup).
+- `reference/` – `read_sensors`-Samples (gPlug L+G E450, Kamstrup, Zähler mit Doppeltarif ohne Summe).
 - `docs/build-pdf.sh` – `EXERCISES.md` als A4-PDF (pandoc + Chrome).
 - `emulator/`, `docker-compose.yml` – gPlug-Emulator (vereinfachte Kopie des Emulators von Michael
   Bieri, MIT): Tasmota-WebUI, `/cm`, `/cs`, `/ufsu`, Zähler und BKW-API simuliert (2 Tage
-  Vorlauf bei jedem App-Start, Mittagstief < 0 von 12 bis 15 Uhr), Zeitraffer im Bedienfeld `/emu`, dort *Auf gPlug übertragen* (`emulator/geraet.py`: aktueller Build als ein `/spot.tapp`, kompakt mit Bytecode-Prüfung; auch zum Herunterladen). Dateisystem
+  Vorlauf bei jedem App-Start, Mittagstief < 0 von 12 bis 15 Uhr), Zeitraffer im Bedienfeld `/emu`, dort *Auf gPlug übertragen* (`emulator/geraet.py`: aktueller Build als ein `/spot.tapp`, kompakt mit Bytecode-Prüfung; auch zum Herunterladen; mehrere gPlugs in einer Liste, Tunnel als `localhost:PORT`, im Container über `host.docker.internal`). Dateisystem
   in `emulator/fs/`, IP/Benutzer in `emulator/data/`. Nur an `127.0.0.1` gebunden. Lokal ohne Docker:
   `PATH=<tasmota-berry>:$PATH python3 emulator/server.py`.
 - `Dockerfile`, `docker-run.sh`, `docker-run.ps1` – Sandbox (opencode 2.0, `berry`, `git`, nur
