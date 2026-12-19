@@ -336,8 +336,9 @@ class SpotApp
 
   # ---------------------------------------------------------------- F2
   # ERWEITERUNGSPUNKT Bonus Bezug: Bezugszähler cfg["supply_path"] = ["z", "Ei"] (OBIS 1.8.0, bei
-  #   Doppeltarif "Ei1" + "Ei2", wie in read_counter) aus derselben read_sensors()-Antwort lesen, ¼-h-Differenz wie bei der Einspeisung in einen dritten
-  #   Puffer SpotStore.supply (0.01 kWh), eigener Zählerstand in persist, Summe in day_sums.
+  #   Doppeltarif "Ei1" + "Ei2", wie in read_counter) aus derselben read_sensors()-Antwort lesen,
+  #   ¼-h-Differenz wie bei der Einspeisung in einen dritten Puffer SpotStore.supply (0.01 kWh),
+  #   eigener Zählerstand in persist, Summe in day_sums.
   #   Anzeige ab Schritt 1: Balken nach unten auf der kWh-Achse, siehe EXERCISES.md.
   # Zählerstand kWh oder nil. Pfad konfigurierbar, Meter-Ausfall = nil.
   # Liefert der Zähler keine Summe (Doppeltarif, z.B. nur "Eo1"/"Eo2" für Hoch-/Niedertarif),

@@ -1,4 +1,4 @@
-#- spot.be — gPlug Spot-Einspeisung, Referenz-App v0.16.0
+#- spot.be — gPlug Spot-Einspeisung, Referenz-App v0.17.0
    Tasmota >= 15.3.0, ESP32-C3.
 
    Funktionen
@@ -25,7 +25,7 @@ import json
 import persist
 import path
 
-var SPOT_VERSION = "0.16.0"     # gleich wie VERSION; Titelzeile, Log und WebUI
+var SPOT_VERSION = "0.17.0"     # gleich wie VERSION; Titelzeile, Log und WebUI
 
 # ============================ Konfiguration ============================
 spot_cfg = {
@@ -399,14 +399,23 @@ class SpotApp
     return [self.counter_at(j, self.cfg["meter_path"]), self.counter_at(j, self.cfg["supply_path"])]
   end
 
-  # Wert am JSON-Pfad als kWh (real) oder nil
+  # Wert am JSON-Pfad als kWh (real) oder nil. Liefert der Zähler keine Summe (Doppeltarif, z.B.
+  # nur "Eo1"/"Eo2" für Hoch-/Niedertarif), werden die Tarifregister zum letzten Schlüssel addiert.
   def counter_at(j, p)
     var v = j
-    for k: p
-      if !isinstance(v, map) || !v.contains(k) return nil end
-      v = v[k]
+    for i: 0 .. size(p) - 2
+      if !isinstance(v, map) || !v.contains(p[i]) return nil end
+      v = v[p[i]]
     end
-    v = real(v)
+    if !isinstance(v, map) return nil end
+    var k = p[-1]
+    if v.contains(k)
+      v = real(v[k])
+    elif v.contains(k + "1")
+      v = real(v[k + "1"]) + real(v.find(k + "2", 0))
+    else
+      return nil
+    end
     return v > 0 ? v : nil          # 0.0 = Meter nicht verbunden
   end
 
