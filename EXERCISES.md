@@ -522,6 +522,10 @@ Browser: Seite **neu laden** (sonst fehlen Chart oder Cursor). Erwartet:
 - Achse links in kWh, Preisachse rechts unverändert, Legende mit «Einspeisung».
 - Summe der Balken ≈ «Einspeisung heute» in der Kopfzeile.
 
+> **⚠️ Auf dem eigenen gPlug keine Balken, `Counter` in `SpotStatus` ist `null`?** Manche Zähler
+> (Doppeltarif) liefern keine Summe `Eo`, nur `Eo1`/`Eo2`. Der Starter addiert sie selbst
+> (`read_counter`); prüfen in der Konsole mit `Br tasmota.read_sensors()`.
+
 *Warum Heap?* Nur ~110 kB RAM frei. Jeder Upload kostet ~1 kB; fällt der Wert stärker, ist die
 Änderung schuld.
 
@@ -945,16 +949,16 @@ Behebe nur diesen Fehler, lade neu hoch und lies das Log erneut.
   `f.write` auch `bytes` nimmt, steht in keiner der beiden: nachfragen statt raten lassen).
   Musterlösung (mit Bezug): `app/steps/bonus_persistenz/spot.be`.
 - **Bezug anzeigen** (ab Schritt 1): Der Zähler liefert neben der Einspeisung `z.Eo` auch den
-  Bezug `z.Ei`. Ziel: Bezug pro ¼ h als Balken **nach unten** auf der kWh-Achse, eigene Farbe
+  Bezug `z.Ei` (bei Doppeltarif nur `z.Ei1`/`z.Ei2`). Ziel: Bezug pro ¼ h als Balken **nach unten** auf der kWh-Achse, eigene Farbe
   `COL_SUPPLY`, Textzeile «Bezug heute», Cursor zeigt «Bezug x kWh». Der Preis bekommt ein eigenes
   Feld oberhalb. Nur kWh, keine CHF: BKW liefert den Einspeisetarif, keinen Bezugspreis.
   Erweiterungspunkt `# ERWEITERUNGSPUNKT Bonus Bezug` in F2. Vorgaben:
   - `cfg["supply_path"] = ["z", "Ei"]`; `read_sensors()` nur einmal pro Viertelstunde lesen,
     beide Zähler aus derselben Antwort; dritter Puffer `SpotStore.supply` wie `energy`;
   - Zähler mit Doppeltarif liefern keine Summe, sondern nur die Tarifregister, z.B.
-    `"Ei1":35106.887,"Ei2":9313.963,"Eo1":3.357,"Eo2":1.090`. Fehlt der letzte Pfadschlüssel,
-    `<key>1` + `<key>2` addieren (für Einspeisung und Bezug); sonst bleiben `Counter` und
-    `CounterSupply` in `SpotStatus` ohne Fehlermeldung `null`. Vorher auf dem eigenen gPlug
+    `"Ei1":35106.887,"Ei2":9313.963,"Eo1":3.357,"Eo2":1.090`. `read_counter` im Starter addiert sie
+    für die Einspeisung schon; für den Bezug genauso lesen (Hilfsmethode für beide Pfade), sonst
+    bleibt `CounterSupply` in `SpotStatus` ohne Fehlermeldung `null`. Vorher auf dem eigenen gPlug
     `Br tasmota.read_sensors()` in der Konsole ansehen; der Emulator liefert nur `Ei`/`Eo`;
   - zwei Felder in einem SVG (viewBox höher), gleiche Zeitachse: oben Preis (Achse rechts,
     Schattierung «negativer Preis»), unten Energie (Achse links); jedes Feld mit eigener 0-Linie,
@@ -970,6 +974,9 @@ Behebe nur diesen Fehler, lade neu hoch und lies das Log erneut.
   Felder, Bezug gespiegelt), sonst erfindet der Agent eine eigene Achsenlösung.
   Musterlösung auf Basis Schritt 1 (ohne Schattierung «negativer Preis»):
   `app/steps/bonus_bezug/spot.be`.
+
+Musterlösung mit allen Optionen (Schritte 1, 2, 4, 5 und die Bonus-Übungen Bezug, Persistenz,
+CSV-Stunden; ohne Shelly/MQTT): `app/steps/bonus_alle/spot.be`.
 
 </details>
 
