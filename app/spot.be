@@ -28,6 +28,7 @@ var SPOT_VERSION = "0.16.0"     # gleich wie VERSION; Titelzeile, Log und WebUI
 # ============================ Konfiguration ============================
 spot_cfg = {
   "meter_path": ["z", "Eo"],   # JSON-Pfad zum Einspeisezähler in tasmota.read_sensors()
+  "supply_path": ["z", "Ei"],  # JSON-Pfad zum Bezugszähler (OBIS 1.8.0), gleiche Antwort
   "url": "https://api.bkw.ch/api/dyntariffs/v1/tariffs",
   "days": 4,                   # Tage im Ringpuffer (heute, morgen, gestern, vorgestern)
   "csv_dir": "/",              # Ablage der CSV-Dateien
@@ -59,7 +60,7 @@ end
 class SpotStore
   static INVALID = 0x7FFF
   static SLOTS = 100
-  var ndays, keys, prices, energy
+  var ndays, keys, prices, energy, supply
 
   def init(ndays)
     self.ndays = ndays
@@ -67,6 +68,7 @@ class SpotStore
     for i:0..ndays-1 self.keys.push(0) end
     self.prices = bytes(-(ndays * self.SLOTS * 2))
     self.energy = bytes(-(ndays * self.SLOTS * 2))
+    self.supply = bytes(-(ndays * self.SLOTS * 2))
     for i:0..ndays-1 self.clear_day(i) end
   end
 
@@ -74,6 +76,7 @@ class SpotStore
     for s:0..self.SLOTS-1
       self.prices.seti((i * self.SLOTS + s) * 2, self.INVALID, 2)
       self.energy.seti((i * self.SLOTS + s) * 2, self.INVALID, 2)
+      self.supply.seti((i * self.SLOTS + s) * 2, self.INVALID, 2)
     end
   end
 
@@ -125,6 +128,7 @@ class SpotStore
   def energy_at(key, slot) return self.get(self.energy, key, slot) end
   def set_price(key, slot, v)  self.set(self.prices, key, slot, v) end
   def set_energy(key, slot, v) self.set(self.energy, key, slot, v) end
+  def set_supply(key, slot, v) self.set(self.supply, key, slot, v) end
 
   # Anzahl gültiger Werte eines Tages
   def count(buf, key)
@@ -146,6 +150,7 @@ end
 class SpotApp
   var cfg, store
   var cnt, cnt_t           # letzter Zählerstand kWh (real) und Zeitpunkt (lokal)
+  var cnt_s                # letzter Bezugszählerstand kWh (real), gleicher Zeitpunkt cnt_t
   var last_fetch           # Text für UI / SpotStatus
   var tz_warn              # Zeitzonen-Warnung (String) oder nil, stündlich geprüft
   var busy
@@ -166,6 +171,7 @@ class SpotApp
     self.legend_html = self.build_legend()
     self.cnt = persist.find("spot_cnt", nil)
     self.cnt_t = persist.find("spot_cnt_t", 0)
+    self.cnt_s = persist.find("spot_cnt_s", nil)
     if tasmota.version() < 0x0F030000
       log("SPOT: Tasmota < 15.3.0, nicht getestet", 2)
     end
@@ -335,40 +341,66 @@ class SpotApp
   end
 
   # ---------------------------------------------------------------- F2
-  # ERWEITERUNGSPUNKT Bonus Bezug: Bezugszähler cfg["supply_path"] = ["z", "Ei"] (OBIS 1.8.0) aus
-  #   derselben read_sensors()-Antwort lesen, ¼-h-Differenz wie bei der Einspeisung in einen dritten
-  #   Puffer SpotStore.supply (0.01 kWh), eigener Zählerstand in persist, Summe in day_sums.
-  #   Anzeige ab Schritt 1: Balken nach unten auf der kWh-Achse, siehe EXERCISES.md.
-  # Zählerstand kWh oder nil. Pfad konfigurierbar, Meter-Ausfall = nil.
-  def read_counter()
+  # Bonus Bezug: Einspeise- und Bezugszähler aus derselben read_sensors()-Antwort, je eine
+  #   ¼-h-Differenz in SpotStore.energy bzw. SpotStore.supply (0.01 kWh).
+  # Zählerstände [Einspeisung, Bezug] in kWh, je nil bei Meter-Ausfall. read_sensors() nur einmal.
+  def read_counters()
     var j = json.load(tasmota.read_sensors())
-    if j == nil return nil end
+    if j == nil return [nil, nil] end
+    return [self.read_path(j, self.cfg["meter_path"]), self.read_path(j, self.cfg["supply_path"])]
+  end
+
+  # Zählerstand am Pfad p oder nil. Liefert der Zähler keine Summe (z.B. nur "Eo1"/"Eo2" für
+  # Hoch-/Niedertarif), werden die Tarifregister zum letzten Pfadschlüssel addiert.
+  def read_path(j, p)
     var v = j
-    for k: self.cfg["meter_path"]
-      if !isinstance(v, map) || !v.contains(k) return nil end
-      v = v[k]
+    for i: 0 .. size(p) - 2
+      if !isinstance(v, map) || !v.contains(p[i]) return nil end
+      v = v[p[i]]
     end
-    v = real(v)
+    if !isinstance(v, map) return nil end
+    var k = p[-1]
+    if v.contains(k)
+      v = real(v[k])
+    elif v.contains(k + "1")
+      v = real(v[k + "1"]) + real(v.find(k + "2", 0))
+    else
+      return nil
+    end
     return v > 0 ? v : nil          # 0.0 = Meter nicht verbunden
+  end
+
+  # Differenz zweier Zählerstände in 0.01 kWh, begrenzt auf den Pufferbereich
+  def counter_diff(c, prev)
+    var d = spot_round(c * 100) - spot_round(prev * 100)
+    if d < 0 d = 0 end
+    if d > 32000 d = 32000 end
+    return d
   end
 
   # Alle 15 min: Differenz der letzten Viertelstunde speichern, Tagesende abschliessen
   def on_quarter()
     if !spot_time_ok() return end
     var now = spot_now()
-    var c = self.read_counter()
-    if c != nil
+    var cs = self.read_counters()
+    var c = cs[0]
+    var cb = cs[1]
+    if c != nil || cb != nil
       var age = now - self.cnt_t
-      if self.cnt != nil && age > 600 && age < 1500       # genau eine Viertelstunde alt
-        var d = spot_round(c * 100) - spot_round(self.cnt * 100)   # Einheit 0.01 kWh
-        if d < 0 d = 0 end
-        if d > 32000 d = 32000 end
+      if age > 600 && age < 1500                            # genau eine Viertelstunde alt
         var t = now - 900                                   # Slot, der gerade endete
-        self.store.set_energy(spot_day(t), spot_slot(t), d)
+        if c != nil && self.cnt != nil
+          self.store.set_energy(spot_day(t), spot_slot(t), self.counter_diff(c, self.cnt))
+        end
+        if cb != nil && self.cnt_s != nil
+          self.store.set_supply(spot_day(t), spot_slot(t), self.counter_diff(cb, self.cnt_s))
+        end
       end
       self.cnt = c
+      self.cnt_s = cb
       self.cnt_t = now
       persist.spot_cnt = c
+      persist.spot_cnt_s = cb
       persist.spot_cnt_t = now
     end
     if spot_slot(now) == 0                                  # erster Slot des neuen Tages
@@ -379,17 +411,21 @@ class SpotApp
   end
 
   # ---------------------------------------------------------------- F4
-  # Summen eines Tages: [kWh, CHF, Anzahl Slots mit Energie]. Liest die Puffer direkt (day_off).
+  # Summen eines Tages: [kWh, CHF, Anzahl Slots mit Energie, Bezug kWh]. Liest die Puffer direkt (day_off).
   def day_sums(key)
     var off = self.store.day_off(key)
-    if off < 0 return [0.0, 0.0, 0] end
+    if off < 0 return [0.0, 0.0, 0, 0.0] end
     var pb = self.store.prices
     var eb = self.store.energy
+    var sb = self.store.supply
     var inv = self.store.INVALID
     var e = 0
+    var b = 0
     var v = 0.0
     var n = 0
     for s:0..self.store.SLOTS-1
+      var su = sb.geti(off + s * 2, 2)
+      if su != inv b += su end
       var en = eb.geti(off + s * 2, 2)
       if en == inv continue end
       e += en
@@ -397,7 +433,7 @@ class SpotApp
       var p = pb.geti(off + s * 2, 2)
       if p != inv v += en * p end             # 0.01 kWh * 1/10000 CHF/kWh = 1e-6 CHF, real wegen Überlauf
     end
-    return [e / 100.0, v / 1000000.0, n]
+    return [e / 100.0, v / 1000000.0, n, b / 100.0]
   end
 
   # Summen von heute, gecacht: WebUI und Telemetrie fragen sie alle paar Sekunden, ändern tun sie
@@ -521,11 +557,13 @@ class SpotApp
     for i:0..self.store.ndays-1
       var k = self.store.keys[i]
       if k == 0 continue end
-      days += string.format('%s{"day":"%s","prices":%d,"energy":%d}', size(days) > 0 ? "," : "",
-        tasmota.strftime("%Y-%m-%d", k), self.store.count(self.store.prices, k), self.store.count(self.store.energy, k))
+      days += string.format('%s{"day":"%s","prices":%d,"energy":%d,"supply":%d}', size(days) > 0 ? "," : "",
+        tasmota.strftime("%Y-%m-%d", k), self.store.count(self.store.prices, k), self.store.count(self.store.energy, k),
+        self.store.count(self.store.supply, k))
     end
-    tasmota.resp_cmnd(string.format('{"SpotStatus":{"Now":"%s","Counter":%s,"CounterTime":"%s","LastFetch":"%s","Warn":%s,"HeapFree":%d,"Days":[%s]}}',
+    tasmota.resp_cmnd(string.format('{"SpotStatus":{"Now":"%s","Counter":%s,"CounterSupply":%s,"CounterTime":"%s","LastFetch":"%s","Warn":%s,"HeapFree":%d,"Days":[%s]}}',
       spot_time_ok() ? tasmota.time_str(spot_now()) : "", self.cnt == nil ? "null" : string.format("%.3f", self.cnt),
+      self.cnt_s == nil ? "null" : string.format("%.3f", self.cnt_s),
       self.cnt_t > 0 ? tasmota.time_str(self.cnt_t) : "", self.last_fetch,
       self.tz_warn == nil ? "null" : '"' + self.tz_warn + '"', tasmota.memory("heap_free"), days))
   end
@@ -571,6 +609,7 @@ class SpotApp
 
   # Farben (Legende, Kurven, Kopfzeilen, Cursor-Script)
   static COL_ENERGY = "#7bc96f"
+  static COL_SUPPLY = "#b48ef0"
   static COL_NEG = "#f0a35e"
   static COL_PRICE = "#5bc8f5"
   static COL_PAY = "#f5d04c"
@@ -685,6 +724,7 @@ class SpotApp
     tasmota.web_send(string.format("<tr><th>Spotpreis jetzt</th><td style='color:%s'>%s</td></tr>",
       self.COL_PRICE, pnow == nil ? "–" : string.format("%.1f Rp/kWh", pnow / 100.0)))
     tasmota.web_send(string.format("<tr><th>Einspeisung heute</th><td style='color:%s'>%.2f kWh</td></tr>", self.COL_ENERGY, sums[0]))
+    tasmota.web_send(string.format("<tr><th>Bezug heute</th><td style='color:%s'>%.2f kWh</td></tr>", self.COL_SUPPLY, sums[3]))
     tasmota.web_send(string.format("<tr><th>Vergütung heute</th><td style='color:%s'>%.2f CHF</td></tr>",
       sums[1] >= 0 ? self.COL_PAY : self.COL_COST, sums[1]))
     tasmota.web_send("</table>")
@@ -867,8 +907,8 @@ class SpotApp
     var key = spot_day(now)
     var p = self.store.price(key, spot_slot(now))
     var sums = self.today_sums(key)
-    tasmota.response_append(string.format(',"Spot":{"Price":%s,"EnergyToday":%.2f,"RevenueToday":%.2f}',
-      p == nil ? "null" : string.format("%.4f", p / 10000.0), sums[0], sums[1]))
+    tasmota.response_append(string.format(',"Spot":{"Price":%s,"EnergyToday":%.2f,"RevenueToday":%.2f,"SupplyToday":%.2f}',
+      p == nil ? "null" : string.format("%.4f", p / 10000.0), sums[0], sums[1], sums[3]))
   end
 
   # ERWEITERUNGSPUNKT Bonus Persistenz: hier, nach jedem erfolgreichen Abruf, höchstens stündlich

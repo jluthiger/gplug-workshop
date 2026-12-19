@@ -951,6 +951,11 @@ Behebe nur diesen Fehler, lade neu hoch und lies das Log erneut.
   Erweiterungspunkt `# ERWEITERUNGSPUNKT Bonus Bezug` in F2. Vorgaben:
   - `cfg["supply_path"] = ["z", "Ei"]`; `read_sensors()` nur einmal pro Viertelstunde lesen,
     beide Zähler aus derselben Antwort; dritter Puffer `SpotStore.supply` wie `energy`;
+  - Zähler mit Doppeltarif liefern keine Summe, sondern nur die Tarifregister, z.B.
+    `"Ei1":35106.887,"Ei2":9313.963,"Eo1":3.357,"Eo2":1.090`. Fehlt der letzte Pfadschlüssel,
+    `<key>1` + `<key>2` addieren (für Einspeisung und Bezug); sonst bleiben `Counter` und
+    `CounterSupply` in `SpotStatus` ohne Fehlermeldung `null`. Vorher auf dem eigenen gPlug
+    `Br tasmota.read_sensors()` in der Konsole ansehen; der Emulator liefert nur `Ei`/`Eo`;
   - zwei Felder in einem SVG (viewBox höher), gleiche Zeitachse: oben Preis (Achse rechts,
     Schattierung «negativer Preis»), unten Energie (Achse links); jedes Feld mit eigener 0-Linie,
     keine dritte Achse; `nice_range` mit höchstens 5 (Preis) bzw. 6 (Energie) Stufen;
