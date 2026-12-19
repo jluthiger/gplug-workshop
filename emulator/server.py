@@ -502,6 +502,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if act == "geraet":
                 return self.json(geraet.set(a.get("ip"), a.get("user"), a.get("password")))
+            if act == "geraet/entfernen":
+                return self.json(geraet.entfernen(a.get("ip")))
             if act == "geraet/test":
                 return self.json({"ok": True, "text": geraet.test()})
             if act == "geraet/upload":

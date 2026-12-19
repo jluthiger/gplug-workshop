@@ -14,8 +14,11 @@ alte Einzeldateien /spot.be bzw. /spot.bec vom Workshop entfernen (sonst liefe d
 BrRestart, Heap prüfen (unter 100 kB: Restart 1), letzte Konsolenzeilen ins Emulator-Log.
 /autoexec.be auf dem gPlug bleibt unverändert (eigene Zeilen des Menschen).
 
-IP und Benutzer stehen in data/geraet.json, das Passwort nur im Speicher (nie auf Disk,
-nie zurück an den Browser). Tasmota mit WebPassword: Benutzer "admin", HTTP Basic Auth.
+Mehrere gPlugs: IP (oder Host:Port, z.B. ein Tunnel auf localhost:9081) und Benutzer stehen als
+Liste in data/geraet.json, eines ist aktiv. Passwörter nur im Speicher, pro Gerät (nie auf Disk, nie
+zurück an den Browser). Tasmota mit WebPassword: Benutzer "admin", HTTP Basic Auth.
+Im Container zeigt localhost auf den Container selbst: localhost/127.0.0.1 wird dort für die
+Verbindung durch host.docker.internal ersetzt (docker-compose.yml: extra_hosts host-gateway).
 """
 
 import base64
@@ -42,6 +45,8 @@ TAPP_AUTOEXEC = (b'# autoexec.be im .tapp - Tasmota f\xc3\xbchrt sie beim Start 
                  b'load(tasmota.wd + "spot.be")\n')
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOST = re.compile(r"^[A-Za-z0-9.\-]+(:[0-9]{1,5})?$")
+LOKAL = ("localhost", "127.0.0.1")
+IM_CONTAINER = os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv")
 
 
 class Fehler(Exception):
@@ -53,24 +58,43 @@ class Geraet:
         self.fs = fs
         self.cfg_path = cfg_path
         self.log = log
-        self.ip = ""
+        self.ip = ""                      # aktives Gerät
         self.user = "admin"
-        self.password = ""
+        self.geraete = []                 # [{"ip", "user"}], gespeichert in geraet.json
+        self.pw = {}                      # ip -> Passwort, nur im Speicher
         self.busy = False
         try:
             with open(cfg_path, encoding="utf-8") as f:
                 c = json.load(f)
             self.ip = str(c.get("ip", ""))
             self.user = str(c.get("user", "admin")) or "admin"
+            for g in c.get("geraete", []):
+                if isinstance(g, dict) and g.get("ip"):
+                    self.geraete.append({"ip": str(g["ip"]), "user": str(g.get("user") or "admin")})
         except (OSError, ValueError):
             pass
+        if self.ip and not any(g["ip"] == self.ip for g in self.geraete):   # alte geraet.json: nur ip/user
+            self.geraete.append({"ip": self.ip, "user": self.user})
+
+    @property
+    def password(self):
+        return self.pw.get(self.ip, "")
 
     # --- Einstellungen --------------------------------------------------------
 
     def info(self):
-        return {"ip": self.ip, "user": self.user, "password_set": bool(self.password), "busy": self.busy}
+        return {"ip": self.ip, "user": self.user, "password_set": bool(self.password), "busy": self.busy,
+                "geraete": [dict(g, password_set=bool(self.pw.get(g["ip"]))) for g in self.geraete]}
+
+    def _speichern(self):
+        os.makedirs(os.path.dirname(self.cfg_path), exist_ok=True)
+        with open(self.cfg_path, "w", encoding="utf-8") as f:
+            json.dump({"ip": self.ip, "user": self.user, "geraete": self.geraete}, f)
 
     def set(self, ip=None, user=None, password=None):
+        """Gerät aktiv setzen; neues Gerät kommt in die Liste, bekanntes wird nachgeführt."""
+        if self.busy:
+            raise Fehler("Übertragung läuft, Gerät erst danach wechseln")
         if ip is not None:
             ip = str(ip).strip()
             for p in ("http://", "https://"):
@@ -78,23 +102,51 @@ class Geraet:
                     ip = ip[len(p):]
             ip = ip.rstrip("/")
             if ip and not HOST.match(ip):
-                raise Fehler("IP-Adresse ungültig (Beispiel: 192.168.1.50)")
+                raise Fehler("Adresse ungültig (Beispiele: 192.168.1.50, localhost:9081)")
+            if ip != self.ip:
+                g = next((g for g in self.geraete if g["ip"] == ip), None)
+                self.user = g["user"] if g else "admin"
             self.ip = ip
         if user is not None:
             self.user = str(user).strip() or "admin"
-        if password is not None:          # leer = kein Passwort; None = unverändert
-            self.password = str(password)
-        os.makedirs(os.path.dirname(self.cfg_path), exist_ok=True)
-        with open(self.cfg_path, "w", encoding="utf-8") as f:
-            json.dump({"ip": self.ip, "user": self.user}, f)
+        if password is not None and self.ip:   # leer = kein Passwort; None = unverändert
+            self.pw[self.ip] = str(password)
+        if self.ip:
+            g = next((g for g in self.geraete if g["ip"] == self.ip), None)
+            if g:
+                g["user"] = self.user
+            else:
+                self.geraete.append({"ip": self.ip, "user": self.user})
+        self._speichern()
         return self.info()
+
+    def entfernen(self, ip):
+        """Gerät aus der Liste nehmen (mit Passwort); war es aktiv, wird das erste übrige aktiv."""
+        if self.busy:
+            raise Fehler("Übertragung läuft")
+        ip = str(ip or "")
+        self.geraete = [g for g in self.geraete if g["ip"] != ip]
+        self.pw.pop(ip, None)
+        if self.ip == ip:
+            g = self.geraete[0] if self.geraete else {"ip": "", "user": "admin"}
+            self.ip, self.user = g["ip"], g["user"]
+        self._speichern()
+        return self.info()
+
+    def _ziel(self):
+        """Host:Port für die Verbindung. Im Container zeigt localhost auf den Container selbst:
+        dort localhost/127.0.0.1 durch host.docker.internal ersetzen (Tunnel auf dem Notebook)."""
+        host, _, port = self.ip.partition(":")
+        if IM_CONTAINER and host in LOKAL:
+            host = "host.docker.internal"
+        return host + (":" + port if port else "")
 
     # --- HTTP zum gPlug -------------------------------------------------------
 
     def _req(self, path, params=None, data=None, headers=None, timeout=10):
         if not self.ip:
             raise Fehler("keine IP-Adresse eingetragen")
-        url = f"http://{self.ip}{path}"
+        url = f"http://{self._ziel()}{path}"
         if params:
             url += "?" + urllib.parse.urlencode(params)
         hdr = dict(headers or {})
@@ -110,7 +162,8 @@ class Geraet:
                 raise Fehler("Zugangsdaten falsch oder fehlen (HTTP 401)")
             return e.code, e.read()
         except (urllib.error.URLError, OSError) as e:
-            raise Fehler(f"http://{self.ip} nicht erreichbar ({getattr(e, 'reason', e)})")
+            via = "" if self._ziel() == self.ip else f" via {self._ziel()}"
+            raise Fehler(f"http://{self.ip}{via} nicht erreichbar ({getattr(e, 'reason', e)})")
 
     def cmd(self, line, timeout=15):
         params = {"cmnd": line}

@@ -140,7 +140,7 @@ App selbst und addiert die Tarifregister.
 - `docs/build-pdf.sh` – `EXERCISES.md` als A4-PDF (pandoc + Chrome).
 - `emulator/`, `docker-compose.yml` – gPlug-Emulator (vereinfachte Kopie des Emulators von Michael
   Bieri, MIT): Tasmota-WebUI, `/cm`, `/cs`, `/ufsu`, Zähler und BKW-API simuliert (2 Tage
-  Vorlauf bei jedem App-Start, Mittagstief < 0 von 12 bis 15 Uhr), Zeitraffer im Bedienfeld `/emu`, dort *Auf gPlug übertragen* (`emulator/geraet.py`: aktueller Build als ein `/spot.tapp`, kompakt mit Bytecode-Prüfung; auch zum Herunterladen). Dateisystem
+  Vorlauf bei jedem App-Start, Mittagstief < 0 von 12 bis 15 Uhr), Zeitraffer im Bedienfeld `/emu`, dort *Auf gPlug übertragen* (`emulator/geraet.py`: aktueller Build als ein `/spot.tapp`, kompakt mit Bytecode-Prüfung; auch zum Herunterladen; mehrere gPlugs in einer Liste, Tunnel als `localhost:PORT`, im Container über `host.docker.internal`). Dateisystem
   in `emulator/fs/`, IP/Benutzer in `emulator/data/`. Nur an `127.0.0.1` gebunden. Lokal ohne Docker:
   `PATH=<tasmota-berry>:$PATH python3 emulator/server.py`.
 - `Dockerfile`, `docker-run.sh`, `docker-run.ps1` – Sandbox (opencode 2.0, `berry`, `git`, nur

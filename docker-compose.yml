@@ -3,8 +3,9 @@
 #   docker compose logs -f emulator   Konsole mitlesen
 #   docker compose down               stoppen
 # Ziel von upload.sh, brcmd.sh, log.sh ist immer der Emulator. Auf den echten gPlug lädt man im
-# Bedienfeld http://localhost:8080/emu («Auf gPlug übertragen»: IP, Benutzer, Passwort).
-# Dateisystem des Emulators in emulator/fs/, Einstellungen (IP, Benutzer) in emulator/data/.
+# Bedienfeld http://localhost:8080/emu («Auf gPlug übertragen»: IP oder localhost:PORT bei Tunnel,
+# Benutzer, Passwort; mehrere gPlugs in einer Liste).
+# Dateisystem des Emulators in emulator/fs/, Einstellungen (gPlugs mit IP, Benutzer) in emulator/data/.
 # Bei "up" immer den Dienst nennen.
 
 services:
@@ -14,6 +15,10 @@ services:
     # Nur auf dem eigenen Notebook erreichbar: das Bedienfeld kann auf den gPlug schreiben
     ports:
       - "127.0.0.1:${EMU_PORT:-8080}:8080"
+    # Tunnel zum gPlug auf dem Notebook (z.B. localhost:9081): im Container als host.docker.internal
+    # erreichbar; unter Docker Desktop schon da, unter Linux erst mit diesem Eintrag
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./emulator/fs:/emu/fs
       - ./emulator/data:/emu/data
